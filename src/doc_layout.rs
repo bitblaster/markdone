@@ -20,7 +20,7 @@ use vello::peniko::{Brush, Color, Fill};
 
 use crate::buffer::RenderSnapshot;
 use crate::consts::UI_LINE_HEIGHT;
-use crate::diff::{DiffState, InlineChange};
+use crate::diff::{DiffState, InlineChange, TableDiff};
 use crate::editor::EditorTheme;
 use crate::image_cache::{ImageCache, ImagePaint, ImageState, draw_paint};
 use crate::inline::{
@@ -304,7 +304,46 @@ pub struct TableLayout {
     active: Option<CellPos>,
     /// Height (device px) of one text line, for the caret in an empty cell.
     line_h: f32,
+    /// Git diff: the columns deleted since HEAD, drawn as ghost columns where they were
+    /// (between the real ones, which `col_x` leaves room for).
+    ghost_cols: Vec<GhostCol>,
+    /// Git diff: the real columns added since HEAD (tinted).
+    added_cols: Vec<usize>,
+    /// Git diff: the current header line of the table diff this layout was built with
+    /// (ghost rows of that table then sit their cells on these columns).
+    diff_header: Option<usize>,
 }
+
+/// A deleted column of a grid table (git diff), shown in its old place: its box and
+/// width (device px, like `col_x`/`col_w`, capped at [`GHOST_COL_MAX_W`]), and the HEAD
+/// cell of each current row (`None` for a row added since, or a ragged one).
+struct GhostCol {
+    x: f32,
+    w: f32,
+    align: Align,
+    /// The HEAD column it was.
+    old_col: usize,
+    cells: Vec<Option<Rc<parley::Layout<Brush>>>>,
+}
+
+impl GhostCol {
+    /// Left edge of the glyphs of a `width`-wide layout in this column (as `text_x_for`).
+    fn text_x(&self, width: f32, cell_pad_x: f32) -> f32 {
+        let extra = (self.w - width).max(0.0);
+        let shift = match self.align {
+            Align::Left => 0.0,
+            Align::Right => extra,
+            Align::Center => extra / 2.0,
+        };
+        self.x + cell_pad_x + shift
+    }
+}
+
+/// Widest a deleted (ghost) column of the git diff grows (logical px): past it, its text
+/// wraps. It also takes at most [`GHOST_COL_MAX_SHARE`] of the table's width, so the
+/// current columns keep most of the room.
+const GHOST_COL_MAX_W: f32 = 160.0;
+const GHOST_COL_MAX_SHARE: f32 = 0.3;
 
 impl TableLayout {
     /// Row index into `row_heights`/`row_layouts` for a header/body kind (`None` for the
@@ -502,6 +541,19 @@ fn table_key(
     h.finish()
 }
 
+/// Hash of what a table diff adds to a table's layout: its column mapping and the HEAD
+/// table the ghost columns come from.
+fn table_diff_hash(d: &DiffState, td: &TableDiff) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    td.columns.hash(&mut h);
+    td.new_to_old_row.hash(&mut h);
+    td.new_lines.start.hash(&mut h);
+    if let Some((ot, _)) = d.old_snapshot.table_row_at_line(td.old_lines.start) {
+        table_content_hash(&d.old_snapshot, &ot.block).hash(&mut h);
+    }
+    h.finish() | 1
+}
+
 /// Hash of a table block's source bytes — its layout-affecting content.
 fn table_content_hash(snapshot: &RenderSnapshot, block: &Range<usize>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -531,6 +583,7 @@ fn build_table_layout(
     params: &LayoutParams,
     max_advance: f32,
     active: Option<ActiveCell>,
+    ghost: Option<(&DiffState, &TableDiff)>,
 ) -> TableLayout {
     let LayoutParams {
         scale,
@@ -610,24 +663,84 @@ fn build_table_layout(
         grid.push(rowdata);
     }
 
-    let overhead = ncols as f32 * 2.0 * cell_pad_x + (ncols as f32 + 1.0) * border;
+    // Git diff: the deleted columns' HEAD cells for each current row, measured.
+    let ghost_src = ghost
+        .map(|(d, td)| measure_ghost_columns(engine, d, td, theme, params, rows.len()))
+        .unwrap_or_default();
+    let all_cols = (ncols + ghost_src.len()) as f32;
+    let overhead = all_cols * 2.0 * cell_pad_x + (all_cols + 1.0) * border;
     let avail = (max_advance - overhead).max(1.0);
-    let col_w = fit_columns(&natural, &header_w, avail);
+    let ghost_w: Vec<f32> = ghost_src
+        .iter()
+        .map(|g| {
+            g.natural
+                .min(GHOST_COL_MAX_W * scale)
+                .min(avail * GHOST_COL_MAX_SHARE)
+                .max(1.0)
+        })
+        .collect();
+    let col_w = fit_columns(
+        &natural,
+        &header_w,
+        (avail - ghost_w.iter().sum::<f32>()).max(1.0),
+    );
 
-    // Column x-origins (prefix sum of box widths + border).
+    // Column x-origins (prefix sum of box widths + border), the ghost columns in their
+    // old places between the real ones.
     let mut col_x = Vec::with_capacity(ncols);
+    let mut ghost_x = vec![0f32; ghost_src.len()];
     let mut x = border;
-    for &w in &col_w {
-        col_x.push(x);
-        x += w + 2.0 * cell_pad_x + border;
+    for c in 0..=ncols {
+        for (g, src) in ghost_src.iter().enumerate() {
+            if src.before == c {
+                ghost_x[g] = x;
+                x += ghost_w[g] + 2.0 * cell_pad_x + border;
+            }
+        }
+        if let Some(&w) = col_w.get(c) {
+            col_x.push(x);
+            x += w + 2.0 * cell_pad_x + border;
+        }
     }
+    let mut ghost_cols: Vec<GhostCol> = ghost_src
+        .iter()
+        .enumerate()
+        .map(|(g, src)| GhostCol {
+            x: ghost_x[g],
+            w: ghost_w[g],
+            align: src.align,
+            old_col: src.old_col,
+            cells: Vec::with_capacity(rows.len()),
+        })
+        .collect();
 
     // Re-lay each cell wrapped to its column width, tracking the tallest cell per row.
     let mut row_layouts: GridLayouts = Vec::with_capacity(rows.len());
     let mut row_heights = Vec::with_capacity(rows.len());
-    for rowdata in grid {
+    for (r, rowdata) in grid.into_iter().enumerate() {
         let mut layouts = Vec::with_capacity(ncols);
         let mut max_h = 0f32;
+        for (g, src) in ghost_src.iter().enumerate() {
+            let cell = src
+                .cells
+                .get(r)
+                .and_then(|c| c.as_ref())
+                .map(|(text, runs)| {
+                    Rc::new(engine.build_line(
+                        text,
+                        scale,
+                        base_font_size,
+                        line_height,
+                        fg,
+                        Some(ghost_w[g]),
+                        runs,
+                    ))
+                });
+            if let Some(l) = &cell {
+                max_h = max_h.max(l.height());
+            }
+            ghost_cols[g].cells.push(cell);
+        }
         for (c, cell) in rowdata.into_iter().enumerate() {
             match cell {
                 Some(MeasuredCell {
@@ -680,7 +793,88 @@ fn build_table_layout(
         row_layouts,
         active: active.map(|a| a.pos),
         line_h: base_font_size * line_height * scale,
+        ghost_cols,
+        added_cols: ghost.map_or_else(Vec::new, |(_, td)| {
+            (0..ncols).filter(|&c| td.is_added(c)).collect()
+        }),
+        diff_header: ghost.map(|(_, td)| td.new_lines.start),
     }
+}
+
+/// A deleted column's HEAD cells, measured (see [`measure_ghost_columns`]).
+struct GhostColumnSource {
+    /// Shown just before this current column.
+    before: usize,
+    old_col: usize,
+    align: Align,
+    /// Widest cell (device px, unwrapped).
+    natural: f32,
+    /// Display text and runs of the HEAD cell of each current row.
+    cells: Vec<Option<(String, Vec<StyleRun>)>>,
+}
+
+/// The deleted columns of table diff `td`, each with the HEAD cell of every one of the
+/// current table's `nrows` rows (header first): the cell of the HEAD row that row
+/// matches, styled as in HEAD (the header bold).
+fn measure_ghost_columns(
+    engine: &mut TextEngine,
+    d: &DiffState,
+    td: &TableDiff,
+    theme: &EditorTheme,
+    params: &LayoutParams,
+    nrows: usize,
+) -> Vec<GhostColumnSource> {
+    let LayoutParams {
+        scale,
+        base_font_size,
+        line_height,
+        fg,
+        ..
+    } = *params;
+    let old = &d.old_snapshot;
+    let Some((ot, _)) = old.table_row_at_line(td.old_lines.start) else {
+        return Vec::new();
+    };
+    let deleted = td.deleted();
+    let mut out = Vec::with_capacity(deleted.len());
+    for (before, old_col) in deleted {
+        let mut natural = 0f32;
+        let mut cells = Vec::with_capacity(nrows);
+        for r in 0..nrows {
+            let old_row = td.new_to_old_row.get(r).copied().flatten();
+            let row = old_row.and_then(|or| {
+                if or == 0 {
+                    Some(&ot.header)
+                } else {
+                    ot.body.get(or - 1)
+                }
+            });
+            let Some(cell) = row.and_then(|row| row.cells.get(old_col)) else {
+                cells.push(None);
+                continue;
+            };
+            let line = old.rope.byte_to_line(cell.content.start);
+            let styles = old.tree_styles_for_line(line);
+            let CellRender { text, mut runs, .. } =
+                build_cell_render(old, theme, cell.content.clone(), &styles, false);
+            if old_row == Some(0) {
+                bold_header_cell(&text, &mut runs, fg);
+            }
+            let w = engine
+                .build_line(&text, scale, base_font_size, line_height, fg, None, &runs)
+                .width();
+            natural = natural.max(w);
+            cells.push(Some((text, runs)));
+        }
+        out.push(GhostColumnSource {
+            before,
+            old_col,
+            align: ot.aligns.get(old_col).copied().unwrap_or(Align::Left),
+            natural,
+            cells,
+        });
+    }
+    out
 }
 
 /// Content widths (device px) of a grid table's columns, from each column's natural width
@@ -909,6 +1103,8 @@ struct GhostRow {
     header: bool,
     /// One cell per column of `grid` (`None` for a ragged/missing cell).
     cells: Vec<Option<GhostCell>>,
+    /// One cell per ghost (deleted) column of `grid`.
+    ghost_cells: Vec<Option<GhostCell>>,
 }
 
 struct GhostCell {
@@ -1121,7 +1317,14 @@ fn build_ghost_table_row(
         RowKind::Delimiter => return None,
     };
     let ncols = table.ncols.max(1);
-    let grid = match grid.filter(|g| g.col_x.len() == ncols) {
+    // A table whose columns changed (git diff): its old rows sit on the current grid
+    // built for that diff, each cell in the column it is kept in or in its ghost column.
+    let td = d.table_at_old_line(old_line);
+    let fits = |g: &&Rc<TableLayout>| match td {
+        Some(td) => g.diff_header == Some(td.new_lines.start),
+        None => g.col_x.len() == ncols && g.ghost_cols.is_empty(),
+    };
+    let grid = match grid.filter(fits) {
         Some(g) => g.clone(),
         None => {
             let key = table_key(
@@ -1150,6 +1353,7 @@ fn build_ghost_table_row(
                     params,
                     max_advance,
                     None,
+                    None,
                 ))
             })
         }
@@ -1158,13 +1362,10 @@ fn build_ghost_table_row(
     let styles = old.tree_styles_for_line(old_line);
     let line_start = old.line_byte_range(old_line).start;
     let changes = d.old_inline_changes(old_line).unwrap_or(&[]);
-    let mut cells = Vec::with_capacity(grid.col_w.len());
     let mut max_h = 0f32;
-    for (c, &col_w) in grid.col_w.iter().enumerate() {
-        let Some(cell) = row.cells.get(c) else {
-            cells.push(None);
-            continue;
-        };
+    // HEAD cell `old_col` of the row, laid out `width` wide.
+    let mut cell_of = |old_col: Option<usize>, width: f32| {
+        let cell = row.cells.get(old_col?)?;
         let CellRender {
             text,
             mut runs,
@@ -1180,13 +1381,32 @@ fn build_ghost_table_row(
             base_font_size,
             line_height,
             fg,
-            Some(col_w.max(1.0)),
+            Some(width.max(1.0)),
             &runs,
         );
         max_h = max_h.max(layout.height());
         let inline = cell_changes_to_display(&map, &cell.content, line_start, changes);
-        cells.push(Some(GhostCell { layout, inline }));
-    }
+        Some(GhostCell { layout, inline })
+    };
+    // The HEAD column shown in current column `c` (none in an added one).
+    let old_col = |c: usize| match td.filter(|_| grid.diff_header.is_some()) {
+        Some(td) => td.columns.iter().find_map(|col| match *col {
+            crate::diff::DiffColumn::Kept { old, new } if new == c => Some(old),
+            _ => None,
+        }),
+        None => Some(c),
+    };
+    let cells: Vec<Option<GhostCell>> = grid
+        .col_w
+        .iter()
+        .enumerate()
+        .map(|(c, &w)| cell_of(old_col(c), w))
+        .collect();
+    let ghost_cells: Vec<Option<GhostCell>> = grid
+        .ghost_cols
+        .iter()
+        .map(|g| cell_of(Some(g.old_col), g.w))
+        .collect();
     if max_h <= 0.0 {
         max_h = base_font_size * line_height * scale;
     }
@@ -1196,6 +1416,7 @@ fn build_ghost_table_row(
             grid,
             header,
             cells,
+            ghost_cells,
         }),
     })
 }
@@ -2316,8 +2537,20 @@ impl DocLayout {
                             .contains(&cursor_line_start)
                             .then(|| active_cell(snapshot, t, cursor_offset))
                             .flatten();
+                        // Git diff: the table's added and deleted columns, if any.
+                        let header_line = snapshot.rope.byte_to_line(t.header.line.start);
+                        let ghost = diff.and_then(|d| {
+                            d.table_at_new_line(i)
+                                .filter(|td| td.new_lines.start == header_line)
+                                .map(|td| (d, td))
+                        });
+                        if ghost.is_some() {
+                            // Every row changed (a column came or went): the bar spans them.
+                            changed_blocks.push(i);
+                        }
                         let tkey = table_key(
-                            table_content_hash(snapshot, &t.block),
+                            table_content_hash(snapshot, &t.block)
+                                ^ ghost.map_or(0, |(d, td)| table_diff_hash(d, td)),
                             t.block.start,
                             scale,
                             base_font_size,
@@ -2334,6 +2567,7 @@ impl DocLayout {
                                 params,
                                 max_advance,
                                 active,
+                                ghost,
                             ))
                         });
                         (tl, kind)
@@ -3209,10 +3443,29 @@ impl DocLayout {
                 &rect,
             );
         }
+        // The deleted columns' boxes: the row is deleted already, so one red band.
+        for g in &grid.ghost_cols {
+            let cx = (pad_x + g.x) as f64;
+            let rect = Rect::new(cx, top, cx + (g.w + 2.0 * cell_pad_x) as f64, bottom);
+            self.fill_ghost_cell(scene, &rect, row.header, false);
+        }
         let gy = top as f32 + self.table_cell_pad_y;
-        for (c, cell) in row.cells.iter().enumerate() {
-            let Some(cell) = cell else { continue };
-            let gx = pad_x + grid.text_x_for(c, cell.layout.width(), cell_pad_x);
+        let cells = row.cells.iter().enumerate().filter_map(|(c, cell)| {
+            let cell = cell.as_ref()?;
+            Some((
+                pad_x + grid.text_x_for(c, cell.layout.width(), cell_pad_x),
+                cell,
+            ))
+        });
+        let ghost_cells = grid
+            .ghost_cols
+            .iter()
+            .zip(&row.ghost_cells)
+            .filter_map(|(g, cell)| {
+                let cell = cell.as_ref()?;
+                Some((pad_x + g.text_x(cell.layout.width(), cell_pad_x), cell))
+            });
+        for (gx, cell) in cells.chain(ghost_cells) {
             self.fill_display_ranges(
                 scene,
                 &cell.layout,
@@ -3223,6 +3476,35 @@ impl DocLayout {
             );
             engine.draw_line(scene, &cell.layout, (gx, gy));
         }
+    }
+
+    /// Paint a ghost (deleted) column's cell box `rect`: the table's fill (the header's
+    /// when `header`), the red tint when `tint` (a ghost row's own red band is already
+    /// under its body cells; the header's opaque fill hides it, so a header is always
+    /// tinted) and the border.
+    fn fill_ghost_cell(&self, scene: &mut Scene, rect: &Rect, header: bool, tint: bool) {
+        let bg = if header {
+            self.table_header_bg
+        } else {
+            self.table_bg
+        };
+        scene.fill(Fill::NonZero, Affine::IDENTITY, bg, None, rect);
+        if tint || header {
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                self.diff_colors.deleted_bg,
+                None,
+                rect,
+            );
+        }
+        scene.stroke(
+            &Stroke::new(self.table_border as f64),
+            Affine::IDENTITY,
+            self.table_border_color,
+            None,
+            rect,
+        );
     }
 
     /// Paint blockquote gutter rules: one continuous vertical rect per nesting level,
@@ -3305,7 +3587,9 @@ impl DocLayout {
                 let rect = Rect::new(cx, top, cx + box_w, bottom);
                 scene.fill(Fill::NonZero, Affine::IDENTITY, bg, None, &rect);
                 // The header's fill is opaque and would hide the added-row tint under it.
-                if header && diff.is_addition {
+                // An added column is tinted on every row the row tint doesn't cover.
+                let added_col = tl.added_cols.contains(&c);
+                if (header && diff.is_addition) || (added_col && !diff.is_addition) {
                     scene.fill(
                         Fill::NonZero,
                         Affine::IDENTITY,
@@ -3329,6 +3613,11 @@ impl DocLayout {
                 {
                     outline = Some(rect);
                 }
+            }
+            for g in &tl.ghost_cols {
+                let cx = pad_x + g.x as f64;
+                let rect = Rect::new(cx, top, cx + (g.w + 2.0 * cell_pad_x) as f64, bottom);
+                self.fill_ghost_cell(scene, &rect, header, true);
             }
             // Added words in the cells (the row's own text is hidden), over the cell fills.
             if diff.is_addition
@@ -3412,6 +3701,14 @@ impl DocLayout {
                     .iter()
                     .filter(|r| slot.map.display_to_buffer(r.end) != self.caret);
                 self.draw_misspelled(scene, &slot.layout, marked, gx, gy);
+            }
+            // Git diff: the deleted columns' HEAD text.
+            let r = TableLayout::row_index(*kind).unwrap_or(0);
+            for g in &tl.ghost_cols {
+                if let Some(Some(layout)) = g.cells.get(r) {
+                    let gx = pad_x + g.text_x(layout.width(), cell_pad_x);
+                    engine.draw_line(scene, layout, (gx, top + cell_pad_y));
+                }
             }
         }
     }
@@ -4254,10 +4551,9 @@ mod tests {
         assert!(!doc.line_diffs[2].cells[1].is_empty());
     }
 
-    /// A changed header row's ghost is a bold header row; a changed column count falls
-    /// back to the HEAD table's own columns.
+    /// A changed header row's ghost is a bold header row.
     #[test]
-    fn deleted_header_row_and_column_change() {
+    fn deleted_header_row_renders_bold() {
         let mut engine = TextEngine::new();
         let old = "| A | B |\n|---|---|\n| 1 | 2 |\n";
         let new = "| A | Bee |\n|---|---|\n| 1 | 2 |\n";
@@ -4266,15 +4562,70 @@ mod tests {
             panic!("the deleted header should render as cells");
         };
         assert!(row.header);
+    }
 
+    /// An added column is tinted, not a reason to show the whole table twice: no ghost
+    /// rows, the column marked, and the change bar along the table.
+    #[test]
+    fn added_column_is_marked_not_duplicated() {
+        let mut engine = TextEngine::new();
         let old = "| A | B |\n|---|---|\n| 1 | 2 |\n";
         let new = "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n";
         let doc = diff_doc(&mut engine, old, new);
-        let GhostBody::Row(row) = &doc.ghosts[0][0].body else {
-            panic!("the deleted header should render as cells");
+        assert!(doc.ghosts.iter().all(|g| g.is_empty()), "no ghost rows");
+        let (tl, _) = doc.table_lines[0].as_ref().unwrap();
+        assert_eq!(tl.added_cols, vec![2]);
+        assert!(tl.ghost_cols.is_empty());
+        assert!(!doc.diff_bar_spans(f32::INFINITY).is_empty());
+    }
+
+    /// A deleted column is drawn as a ghost column where it was, holding each row's HEAD
+    /// value, no wider than its cap; the real columns make room for it.
+    #[test]
+    fn deleted_column_becomes_a_ghost_column() {
+        let mut engine = TextEngine::new();
+        let long = "a rather long value that would make a wide column on its own";
+        let old = format!("| A | Gone | B |\n|---|---|---|\n| 1 | {long} | 2 |\n| 3 | x | 4 |\n");
+        let new = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
+        let doc = diff_doc(&mut engine, &old, new);
+        assert!(doc.ghosts.iter().all(|g| g.is_empty()), "no ghost rows");
+        let (tl, _) = doc.table_lines[0].as_ref().unwrap();
+        let [g] = tl.ghost_cols.as_slice() else {
+            panic!("one ghost column");
         };
-        assert_eq!(row.grid.col_x.len(), 2, "HEAD table's own two columns");
-        assert_eq!(row.cells.len(), 2);
+        assert_eq!(g.old_col, 1);
+        assert!(g.w <= GHOST_COL_MAX_W + 0.5, "capped: {}", g.w);
+        assert_eq!(g.cells.len(), 3, "header and two rows");
+        assert!(g.cells.iter().all(|c| c.is_some()));
+        // Between column A and column B.
+        assert!(g.x > tl.col_x[0] + tl.col_w[0]);
+        assert!(g.x + g.w < tl.col_x[1]);
+    }
+
+    /// A row deleted from a table that also lost a column: its ghost sits on the current
+    /// grid, each HEAD cell in its kept column or in the ghost column.
+    #[test]
+    fn ghost_row_maps_onto_changed_columns() {
+        let mut engine = TextEngine::new();
+        let old = "| A | Gone | B |\n|---|---|---|\n| 1 | x | 2 |\n| 3 | y | 4 |\n";
+        let new = "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let doc = diff_doc(&mut engine, old, new);
+        let (tl, _) = doc.table_lines[2].as_ref().unwrap();
+        let ghost = doc
+            .ghosts
+            .iter()
+            .flatten()
+            .chain(doc.trailing_ghosts.iter())
+            .find_map(|g| match &g.body {
+                GhostBody::Row(row) => Some(row),
+                _ => None,
+            })
+            .expect("the deleted row renders as cells");
+        assert!(Rc::ptr_eq(&ghost.grid, tl), "on the current grid");
+        assert_eq!(ghost.cells.len(), 2);
+        assert!(ghost.cells.iter().all(|c| c.is_some()));
+        assert_eq!(ghost.ghost_cells.len(), 1);
+        assert!(ghost.ghost_cells[0].is_some(), "\"y\" in the ghost column");
     }
 
     /// The change bar spans a modified line's ghost and its new version as one bar, a
@@ -4900,6 +5251,7 @@ mod tests {
             &params,
             max_advance,
             None,
+            None,
         );
 
         assert_eq!(tl.col_x.len(), 2);
@@ -4946,6 +5298,7 @@ mod tests {
             &styles,
             &params,
             1000.0,
+            None,
             None,
         );
 

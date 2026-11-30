@@ -301,6 +301,11 @@ impl RenderSnapshot {
         styles
     }
 
+    /// Every GFM table, sorted by `block.start`.
+    pub fn tables(&self) -> &[TableInfo] {
+        &self.parsed.tables
+    }
+
     /// Find the table whose `block` byte range contains `offset`. O(log n) binary
     /// search over `tables`, which are sorted by `block.start`.
     pub fn table_containing_offset(&self, offset: usize) -> Option<&TableInfo> {

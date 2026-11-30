@@ -64,6 +64,10 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     ResetZoom,
+    /// Back to where the caret was before the last jump (across documents).
+    PrevLocation,
+    /// Forward again, undoing a Previous Location.
+    NextLocation,
     NextTab,
     PrevTab,
     /// Tab-strip actions, by tab index.
@@ -123,6 +127,8 @@ impl Command {
             Command::Find => "Ctrl+F",
             Command::Replace => "Ctrl+H",
             Command::ToggleOutline => "Ctrl+Shift+O",
+            Command::PrevLocation => "Alt+Left",
+            Command::NextLocation => "Alt+Right",
             Command::NextTab => "Ctrl+Tab",
             Command::PrevTab => "Ctrl+Shift+Tab",
             _ => "",
@@ -136,6 +142,15 @@ impl Command {
     /// Ctrl, the key it uses on every platform (as browsers do).
     pub fn shortcut_label(self) -> std::borrow::Cow<'static, str> {
         let label = self.shortcut();
+        // Option+←/→ moves by word on macOS: locations use Cmd+[ / Cmd+] there, as
+        // browsers and Finder do.
+        if cfg!(target_os = "macos") {
+            match self {
+                Command::PrevLocation => return "Cmd+[".into(),
+                Command::NextLocation => return "Cmd+]".into(),
+                _ => {}
+            }
+        }
         if cfg!(target_os = "macos") && !matches!(self, Command::NextTab | Command::PrevTab) {
             label
                 .replace("Ctrl+", "Cmd+")
@@ -144,6 +159,37 @@ impl Command {
         } else {
             label.into()
         }
+    }
+}
+
+/// Previous / Next Location for a key press: Alt+← / Alt+→ (alone) on Windows and
+/// Linux; Cmd+[ / Cmd+] on macOS, where Option+←/→ moves by word. `cmd` is Cmd (Super)
+/// on macOS; `ctrl` is Ctrl.
+pub fn location_shortcut(
+    key: &winit::keyboard::Key,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+) -> Option<Command> {
+    use winit::keyboard::{Key, NamedKey};
+    if cfg!(target_os = "macos") {
+        if !cmd || ctrl || alt || shift {
+            return None;
+        }
+        return match key {
+            Key::Character(c) if c.as_str() == "[" => Some(Command::PrevLocation),
+            Key::Character(c) if c.as_str() == "]" => Some(Command::NextLocation),
+            _ => None,
+        };
+    }
+    if !alt || ctrl || shift || cmd {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::ArrowLeft) => Some(Command::PrevLocation),
+        Key::Named(NamedKey::ArrowRight) => Some(Command::NextLocation),
+        _ => None,
     }
 }
 
@@ -214,6 +260,27 @@ mod tests {
 
     fn ch(c: &str) -> Key {
         Key::Character(SmolStr::new(c))
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn location_shortcuts_are_bare_alt_arrows() {
+        use winit::keyboard::NamedKey;
+        let left = Key::Named(NamedKey::ArrowLeft);
+        let right = Key::Named(NamedKey::ArrowRight);
+        let f = location_shortcut;
+        assert_eq!(
+            f(&left, false, false, true, false),
+            Some(Command::PrevLocation)
+        );
+        assert_eq!(
+            f(&right, false, false, true, false),
+            Some(Command::NextLocation)
+        );
+        assert_eq!(f(&left, false, false, false, false), None);
+        assert_eq!(f(&left, true, false, true, false), None);
+        assert_eq!(f(&left, false, true, true, false), None);
+        assert_eq!(f(&ch("["), false, false, true, false), None);
     }
 
     #[test]

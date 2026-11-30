@@ -1074,6 +1074,20 @@ impl EditorState {
         Some((t.clone(), pos))
     }
 
+    /// The text of the table cell holding `offset` (any table; not on the delimiter
+    /// row): what Select All selects there. Empty for an empty cell.
+    pub fn table_cell_text_range(&self, offset: usize) -> Option<Range<usize>> {
+        let line = self
+            .buffer
+            .byte_to_line(offset.min(self.buffer.len_bytes()));
+        let (t, kind) = self.table_context_at_line(line)?;
+        if kind == RowKind::Delimiter {
+            return None;
+        }
+        let pos = cell_pos_at(t, self.buffer.rope(), offset)?;
+        self.grid_caret_range(t, pos)
+    }
+
     /// The caret's extent in cell `pos` of `t` (see [`cell_caret_range`]).
     fn grid_caret_range(&self, t: &TableInfo, pos: CellPos) -> Option<Range<usize>> {
         Some(cell_caret_range(self.buffer.rope(), t.cell(pos)?))

@@ -61,6 +61,7 @@ use crate::inline::{GitHubContext, GitHubRef};
 use crate::math;
 #[cfg(feature = "mermaid")]
 use crate::mermaid;
+use crate::nav_history::{Location, NavHistory};
 use crate::outline::current_heading_index;
 use crate::overlay::{
     HoverTarget, draw_autocomplete, draw_hover_popover, find_hover_target, hover_target_at_offset,
@@ -979,6 +980,28 @@ fn forward_file_watch(editor: &mut Editor, id: u64, proxy: &EventLoopProxy<WritE
     }
 }
 
+/// The caret's place in `editor`, the document of tab `tab`.
+fn location_of(tab: u64, editor: &Editor) -> Location {
+    let offset = editor.cursor_position();
+    Location {
+        tab,
+        path: editor.file_path().map(Path::to_path_buf),
+        offset,
+        line: editor.line_of(offset),
+    }
+}
+
+/// A click or a search moves the caret by this many lines or more (or to another
+/// document) to count as a jump for Previous Location.
+const NAV_MIN_LINES: usize = 10;
+
+/// Record `from` as a jump when the caret, now at `here`, moved far from it.
+fn record_if_far(nav: &mut NavHistory, from: Location, here: &Location) {
+    if from.tab != here.tab || from.line.abs_diff(here.line) >= NAV_MIN_LINES {
+        nav.record(from);
+    }
+}
+
 struct App {
     context: RenderContext,
     // One renderer suffices; keyed to the surface's device.
@@ -1078,6 +1101,11 @@ struct App {
     pending_tab_switch: Option<usize>,
     /// `MARKDONE_AUTOTABS`: the final switch back to the first tab has been queued.
     autotabs_returning: bool,
+    /// View → Previous / Next Location: the places jumped away from (memory only).
+    nav: NavHistory,
+    /// A Previous / Next Location jump is under way: the tab switches and caret moves
+    /// it makes are not themselves recorded.
+    nav_replaying: bool,
     /// `MARKDONE_AUTOTABS=<rounds>`: the current round (1-based).
     autotabs_round: u32,
     /// Timestamp of the last auto-scroll tick, so scrolling integrates against real
@@ -1296,6 +1324,8 @@ impl App {
             wheel_zoom_acc: 0.0,
             autoscroll_done: false,
             pending_tab_switch: None,
+            nav: NavHistory::new(),
+            nav_replaying: false,
             autotabs_returning: false,
             autotabs_round: 1,
             last_drag_tick: None,
@@ -1334,6 +1364,19 @@ impl App {
     /// released, scroll anchor saved), swap the target's state in and lay it out at its
     /// saved anchor. Per-view pointer state is reset; a reload missed while in the
     /// background is replayed.
+    /// Where the caret is in the active document.
+    fn current_location(&self) -> Location {
+        location_of(self.tabs[self.active_tab].id, &self.doc_engine.editor)
+    }
+
+    /// The caret jumps away from `from`: remember it for Previous Location (unless the
+    /// jump is itself a Previous / Next Location).
+    fn record_jump_from(&mut self, from: Location) {
+        if !self.nav_replaying {
+            self.nav.record(from);
+        }
+    }
+
     fn switch_tab(&mut self, i: usize) {
         if i == self.active_tab || i >= self.tabs.len() {
             return;
@@ -1341,6 +1384,8 @@ impl App {
         let Some(mut incoming) = self.tabs[i].state.take() else {
             return;
         };
+        // Switching document is a jump: Previous Location comes back here.
+        self.record_jump_from(self.current_location());
         if profile::enabled() {
             eprintln!(
                 "[markdone-mem] switch tab {} -> {i} | {}",
@@ -1474,6 +1519,14 @@ impl App {
             match next {
                 Some(i) => self.switch_tab(i),
                 None => self.open_blank_tab(),
+            }
+        }
+        // The places in a closing document now find it by its file (or go, untitled).
+        for i in 0..self.tabs.len() {
+            if closing(&self.tabs[i]) {
+                let id = self.tabs[i].id;
+                let path = self.tab_editor(i).file_path().map(Path::to_path_buf);
+                self.nav.tab_closed(id, path.as_deref());
             }
         }
         let active_id = self.tabs[self.active_tab].id;
@@ -2071,8 +2124,19 @@ impl App {
     }
 
     /// Put the caret at buffer offset `off` and scroll its line to the top of the view
-    /// (unfolding what hides it).
+    /// (unfolding what hides it). A jump: Previous Location comes back.
     fn go_to_offset(&mut self, off: usize) {
+        let from = self.current_location();
+        if from.line != self.doc_engine.editor.line_of(off) {
+            self.record_jump_from(from);
+        }
+        self.show_offset(off, true);
+    }
+
+    /// Put the caret at buffer offset `off` (unfolding what hides it) and bring its line
+    /// into view: pinned to the top with `pin_top`, else only when it is off screen (then
+    /// a third of the way down).
+    fn show_offset(&mut self, off: usize, pin_top: bool) {
         let Some(state) = self.state.as_ref() else {
             return;
         };
@@ -2083,20 +2147,104 @@ impl App {
         if self.doc_engine.editor.reveal_cursor() {
             self.doc_engine.rebuild_preserving_scroll(w, scale, vh);
         }
+        let place = |doc: &mut DocLayout| {
+            let line = doc.line_of(off);
+            if pin_top {
+                doc.scroll_line_to_top(line, vh);
+                return;
+            }
+            let visible = doc
+                .line_top_screen(line)
+                .is_some_and(|top| top >= 0.0 && top + doc.line_text_height(line).max(1.0) <= vh);
+            if !visible {
+                doc.scroll_line_to_top(line, vh);
+                doc.scroll_y = (doc.scroll_y - vh / 3.0).max(0.0);
+                doc.clamp_scroll(vh);
+            }
+        };
         let mut remeasure = false;
         if let Some(doc) = self.doc_engine.doc.as_mut() {
-            doc.scroll_line_to_top(doc.line_of(off), vh);
+            place(doc);
             remeasure = doc.needs_remeasure(vh);
         }
         // Outside the materialized band: rebuild around the new anchor, then re-pin.
         if remeasure {
             self.doc_engine.rebuild_preserving_scroll(w, scale, vh);
             if let Some(doc) = self.doc_engine.doc.as_mut() {
-                doc.scroll_line_to_top(doc.line_of(off), vh);
+                place(doc);
             }
         }
         sync_image_loads(&self.doc_engine, &self.runtime, &self.proxy);
         self.redraw();
+    }
+
+    /// View → Previous Location (`back`) / Next Location: return to the place the last
+    /// jump left (or the one Previous Location left), reopening its document if it was
+    /// closed.
+    fn navigate(&mut self, back: bool) {
+        let current = self.current_location();
+        let target = if back {
+            self.nav.take_back(&current)
+        } else {
+            self.nav.take_forward(&current)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        self.nav_replaying = true;
+        let arrived = self.go_to_location(&target);
+        self.nav_replaying = false;
+        if arrived {
+            if back {
+                self.nav.arrived_back(current);
+            } else {
+                self.nav.arrived_forward(current);
+            }
+        }
+        self.redraw();
+    }
+
+    /// Activate the document of `target` (its tab, a tab showing its file, or its file
+    /// reopened) and put the caret there. False, after telling the user, when the
+    /// document cannot be found.
+    fn go_to_location(&mut self, target: &Location) -> bool {
+        let index = self.tab_index(target.tab).or_else(|| {
+            let key = target.path.as_ref()?.canonicalize().ok()?;
+            (0..self.tabs.len()).find(|&i| {
+                self.tab_editor(i)
+                    .file_path()
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|p| p == key)
+            })
+        });
+        match index {
+            Some(i) => self.switch_tab(i),
+            None => {
+                let Some(path) = target.path.clone() else {
+                    return false;
+                };
+                if !path.is_file() {
+                    self.show_message(
+                        "Location not found",
+                        format!(
+                            "The document “{}” no longer exists, so its location cannot \
+                             be shown.",
+                            path.display()
+                        ),
+                    );
+                    return false;
+                }
+                self.open_paths(vec![path]);
+            }
+        }
+        // The document may have changed since: clamp the place onto its text.
+        let rope = self.doc_engine.editor.state.buffer.rope();
+        let off = target.offset.min(rope.len_bytes());
+        let off = rope.char_to_byte(rope.byte_to_char(off));
+        if off != self.doc_engine.editor.cursor_position() {
+            self.show_offset(off, false);
+        }
+        true
     }
 
     /// Listen for files dropped on the window when running on Wayland, where winit does
@@ -2513,9 +2661,14 @@ impl App {
                     );
                     return;
                 }
+                let before = self.tabs[self.active_tab].id;
                 self.open_paths(vec![path]);
                 if let Some(anchor) = anchor {
+                    // Opening the document was the jump: don't record its first place too.
+                    let switched = self.tabs[self.active_tab].id != before;
+                    let replaying = std::mem::replace(&mut self.nav_replaying, switched);
                     self.go_to_anchor(&anchor);
+                    self.nav_replaying = replaying;
                 }
             }
             LinkTarget::External(target) => {
@@ -3114,6 +3267,10 @@ impl App {
                 self.doc_engine.editor.toggle_outline();
                 let (w, vh, scale) = state.viewport();
                 self.doc_engine.rebuild_preserving_scroll(w, scale, vh);
+            }
+            Command::PrevLocation | Command::NextLocation => {
+                self.navigate(cmd == Command::PrevLocation);
+                return;
             }
             Command::NextTab | Command::PrevTab => {
                 let n = self.tabs.len();
@@ -5598,6 +5755,11 @@ impl ApplicationHandler<WritEvent> for App {
                         1
                     };
                     self.last_click = Some((now, self.mouse_pos));
+                    // A plain click far from the caret is a jump (Previous Location).
+                    let nav_from =
+                        (self.click_count == 1 && !self.modifiers.shift_key()).then(|| {
+                            location_of(self.tabs[self.active_tab].id, &self.doc_engine.editor)
+                        });
                     self.doc_engine
                         .editor
                         .click(off, self.modifiers.shift_key(), self.click_count);
@@ -5610,6 +5772,13 @@ impl ApplicationHandler<WritEvent> for App {
                             .and_then(|d| d.offset_in_line_at_x(line, self.mouse_pos.0))
                     {
                         self.doc_engine.editor.set_cursor(off2);
+                    }
+                    if let Some(from) = nav_from
+                        && !self.nav_replaying
+                    {
+                        let here =
+                            location_of(self.tabs[self.active_tab].id, &self.doc_engine.editor);
+                        record_if_far(&mut self.nav, from, &here);
                     }
                     self.selection_drag = Some(SelectionDrag::new(self.mouse_pos, state.scale));
                     // Moving the caret off an image line materializes it as an image
@@ -5686,6 +5855,17 @@ impl ApplicationHandler<WritEvent> for App {
                         self.run_command(app_cmd, event_loop);
                         return;
                     }
+                }
+                // Previous / Next Location: Alt+← / Alt+→ (macOS: Cmd+[ / Cmd+]).
+                if let Some(nav_cmd) = crate::commands::location_shortcut(
+                    &event.logical_key,
+                    self.modifiers.control_key(),
+                    self.modifiers.shift_key(),
+                    self.modifiers.alt_key(),
+                    self.modifiers.super_key(),
+                ) {
+                    self.run_command(nav_cmd, event_loop);
+                    return;
                 }
                 // Tab switching: Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / Ctrl+PageUp.
                 if self.modifiers.control_key() && self.tabs.len() > 1 {
@@ -5830,6 +6010,13 @@ impl ApplicationHandler<WritEvent> for App {
                     }
                     let selection_before = self.doc_engine.editor.state.selection;
                     let mut reveal_find_match = false;
+                    // Moving to another match is a jump (Previous Location returns): Enter,
+                    // or a query edit that leaves a caret not on the active match.
+                    let mut find_jump = false;
+                    let on_active_match = self.doc_engine.editor.find_state().is_some_and(|find| {
+                        find.active.and_then(|i| find.matches.get(i))
+                            == Some(&selection_before.range())
+                    });
                     match &event.logical_key {
                         Key::Named(NamedKey::Enter) => {
                             let replace_mode = self
@@ -5864,6 +6051,7 @@ impl ApplicationHandler<WritEvent> for App {
                                 );
                                 return;
                             } else {
+                                find_jump = true;
                                 reveal_find_match = if shift {
                                     self.doc_engine.editor.find_prev()
                                 } else {
@@ -5927,8 +6115,17 @@ impl ApplicationHandler<WritEvent> for App {
                                     self.doc_engine.editor.find_state().is_some_and(|find| {
                                         query_before.as_deref() != Some(find.search.text())
                                     });
+                                find_jump = !on_active_match;
                             }
                         }
+                    }
+                    if find_jump && self.doc_engine.editor.state.selection != selection_before {
+                        let editor = &self.doc_engine.editor;
+                        let id = self.tabs[self.active_tab].id;
+                        let mut from = location_of(id, editor);
+                        from.offset = selection_before.head;
+                        from.line = editor.line_of(selection_before.head);
+                        record_if_far(&mut self.nav, from, &location_of(id, editor));
                     }
                     // Search can jump outside the materialized band or into hidden
                     // Markdown. Scrolling the old layout alone draws empty placeholders.
@@ -6337,6 +6534,8 @@ impl ApplicationHandler<WritEvent> for App {
                     has_file: self.doc_engine.editor.file_path().is_some(),
                     has_selection: self.doc_engine.editor.selection_range().is_some(),
                     in_table: self.doc_engine.editor.in_table(),
+                    can_go_back: self.nav.can_go_back(),
+                    can_go_forward: self.nav.can_go_forward(),
                     tab_count: self.tabs.len(),
                     recent: self
                         .session

@@ -7,6 +7,9 @@
 //! 4. Store DiffState for rendering ghost (deleted) lines and highlighting additions
 
 use crate::buffer::RenderSnapshot;
+use crate::table::{TableInfo, grid_ok};
+pub use crate::table_diff::{DiffColumn, TableDiff};
+use crate::table_diff::{RowOp, TableSide};
 use imara_diff::{Algorithm, Diff, InternedInput};
 use std::ops::Range;
 
@@ -42,21 +45,56 @@ pub struct DiffState {
     pub old_snapshot: RenderSnapshot,
     /// The hunks representing changes.
     pub hunks: Vec<DiffHunk>,
+    /// Grid tables whose columns changed, diffed cell by cell (see `table_diff`):
+    /// the column mapping the renderer needs for added and deleted columns.
+    pub tables: Vec<TableDiff>,
 }
 
 impl DiffState {
-    /// Compute diff state from old snapshot and new text.
+    /// Compute diff state from old snapshot and new text, parsing `new_text` for its
+    /// tables (see [`DiffState::compute_with_tables`] when they are at hand).
     pub fn compute(old_snapshot: RenderSnapshot, old_text: &str, new_text: &str) -> Self {
+        let mut buffer: crate::buffer::Buffer =
+            new_text.parse().expect("Buffer parsing is infallible");
+        let snapshot = buffer.render_snapshot();
+        Self::compute_with_tables(old_snapshot, old_text, new_text, snapshot.tables())
+    }
+
+    /// Compute diff state from old snapshot and new text, whose tables are `new_tables`.
+    /// Grid tables that changed are diffed as tables: cells, not lines.
+    pub fn compute_with_tables(
+        old_snapshot: RenderSnapshot,
+        old_text: &str,
+        new_text: &str,
+        new_tables: &[TableInfo],
+    ) -> Self {
         let hunks = compute_line_hunks(old_text, new_text);
+        let (hunks, tables) = if hunks.is_empty() {
+            (hunks, Vec::new())
+        } else {
+            refine_tables(hunks, old_text, old_snapshot.tables(), new_text, new_tables)
+        };
         Self {
             old_snapshot,
             hunks,
+            tables,
         }
     }
 
-    /// Check if there are any hunks (i.e. the buffer differs from the HEAD base).
+    /// Check if there are any hunks (i.e. the buffer differs from the HEAD base). A
+    /// table whose only change is an added or deleted column has none, but still differs.
     pub fn has_hunks(&self) -> bool {
-        !self.hunks.is_empty()
+        !self.hunks.is_empty() || !self.tables.is_empty()
+    }
+
+    /// The column-changed table at current line `line`, if any.
+    pub fn table_at_new_line(&self, line: usize) -> Option<&TableDiff> {
+        self.tables.iter().find(|t| t.new_lines.contains(&line))
+    }
+
+    /// The column-changed table at HEAD line `line`, if any.
+    pub fn table_at_old_line(&self, line: usize) -> Option<&TableDiff> {
+        self.tables.iter().find(|t| t.old_lines.contains(&line))
     }
 
     /// The hunk whose `new_lines` contains `new_line`, via binary search. Hunks are
@@ -186,6 +224,13 @@ fn compute_word_changes(
     (old_changes, new_changes)
 }
 
+/// [`word_diff_line`] as plain byte ranges.
+pub(crate) fn word_diff_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (dels, adds) = word_diff_line(old, new);
+    let ranges = |v: Vec<InlineChange>| v.into_iter().map(|c| c.range).collect();
+    (ranges(dels), ranges(adds))
+}
+
 /// Word-diff two single lines, returning the line-relative changed ranges on each side.
 fn word_diff_line(old: &str, new: &str) -> (Vec<InlineChange>, Vec<InlineChange>) {
     if old == new {
@@ -258,6 +303,320 @@ fn tokenize_with_positions(text: &str) -> Vec<(&str, Range<usize>)> {
         tokens.push((&text[start..end], start..end));
     }
     tokens
+}
+
+/// Line starts of `text` (byte offsets), to map bytes to lines and back.
+struct LineIndex(Vec<usize>);
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        Self(
+            std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
+        )
+    }
+
+    fn line_of(&self, byte: usize) -> usize {
+        self.0.partition_point(|&s| s <= byte).saturating_sub(1)
+    }
+
+    fn start(&self, line: usize) -> usize {
+        self.0.get(line).copied().unwrap_or(usize::MAX)
+    }
+}
+
+/// The current line HEAD line `old` became, when it is unchanged.
+fn map_old_line(hunks: &[DiffHunk], old: usize) -> Option<usize> {
+    let i = hunks.partition_point(|h| h.old_lines.end <= old);
+    if hunks.get(i).is_some_and(|h| h.old_lines.contains(&old)) {
+        return None;
+    }
+    let delta = i.checked_sub(1).map_or(0, |p| {
+        hunks[p].new_lines.end as isize - hunks[p].old_lines.end as isize
+    });
+    Some((old as isize + delta) as usize)
+}
+
+fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// Pair each changed grid table of HEAD with the current table it became: tables linked
+/// by unchanged lines or sharing a hunk, the strongest links first, keeping document
+/// order. Only pairs a hunk touches are returned, as `(old index, new index)` in order.
+fn pair_tables(
+    hunks: &[DiffHunk],
+    old: &[(usize, Range<usize>)],
+    new: &[(usize, Range<usize>)],
+    old_headers: &[Vec<String>],
+    new_headers: &[Vec<String>],
+) -> Vec<(usize, usize)> {
+    let mut scores: std::collections::HashMap<(usize, usize), f32> = Default::default();
+    for (oi, (_, lines)) in old.iter().enumerate() {
+        for line in lines.clone() {
+            if let Some(n) = map_old_line(hunks, line)
+                && let Some(ni) = new.iter().position(|(_, r)| r.contains(&n))
+            {
+                *scores.entry((oi, ni)).or_default() += 10.0;
+            }
+        }
+    }
+    for h in hunks {
+        for (oi, (_, ol)) in old.iter().enumerate() {
+            if !overlaps(ol, &h.old_lines) {
+                continue;
+            }
+            for (ni, (_, nl)) in new.iter().enumerate() {
+                if overlaps(nl, &h.new_lines) {
+                    let shared = old_headers[oi]
+                        .iter()
+                        .filter(|c| !c.is_empty() && new_headers[ni].contains(c))
+                        .count();
+                    *scores.entry((oi, ni)).or_default() += 1.0 + shared as f32;
+                }
+            }
+        }
+    }
+    let touched = |lines: &Range<usize>, old_side: bool| {
+        hunks
+            .iter()
+            .any(|h| overlaps(lines, if old_side { &h.old_lines } else { &h.new_lines }))
+    };
+    let mut candidates: Vec<((usize, usize), f32)> = scores.into_iter().collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for ((oi, ni), _) in candidates {
+        let free = pairs
+            .iter()
+            .all(|&(a, b)| a != oi && b != ni && (a < oi) == (b < ni));
+        if free && (touched(&old[oi].1, true) || touched(&new[ni].1, false)) {
+            pairs.push((oi, ni));
+        }
+    }
+    pairs.sort();
+    pairs
+}
+
+/// Hunks between `old` and `new` lines, offset to start at lines `o_off` / `n_off`.
+fn segment_hunks(old: &[&str], new: &[&str], o_off: usize, n_off: usize) -> Vec<DiffHunk> {
+    if old.is_empty() && new.is_empty() {
+        return Vec::new();
+    }
+    if old.is_empty() || new.is_empty() {
+        return vec![DiffHunk {
+            old_lines: o_off..o_off + old.len(),
+            new_lines: n_off..n_off + new.len(),
+            old_inline_changes: Vec::new(),
+            new_inline_changes: Vec::new(),
+        }];
+    }
+    let join = |lines: &[&str]| {
+        let mut s = lines.join("\n");
+        s.push('\n');
+        s
+    };
+    let mut hunks = compute_line_hunks(&join(old), &join(new));
+    for h in &mut hunks {
+        h.old_lines = h.old_lines.start + o_off..h.old_lines.end + o_off;
+        h.new_lines = h.new_lines.start + n_off..h.new_lines.end + n_off;
+    }
+    hunks
+}
+
+/// A table pair's line ops as hunks. A run of changed lines is one hunk, except that a
+/// line with a HEAD version (deleted or modified) after the run's new lines starts a new
+/// one, so its ghost shows just above where it was rather than above the whole run.
+fn ops_to_hunks(ops: Vec<RowOp>) -> Vec<DiffHunk> {
+    let mut hunks: Vec<DiffHunk> = Vec::new();
+    let mut open: Option<DiffHunk> = None;
+    let line_changes =
+        |v: Vec<Range<usize>>| v.into_iter().map(|range| InlineChange { range }).collect();
+    for op in ops {
+        let (old, new, old_inline, new_inline) = match op {
+            RowOp::Equal { .. } => {
+                hunks.extend(open.take());
+                continue;
+            }
+            RowOp::Delete(o) => (Some(o), None, Vec::new(), Vec::new()),
+            RowOp::Insert(n) => (None, Some(n), Vec::new(), Vec::new()),
+            RowOp::Modify {
+                old,
+                new,
+                old_inline,
+                new_inline,
+            } => (Some(old), Some(new), old_inline, new_inline),
+        };
+        if old.is_some() && open.as_ref().is_some_and(|h| !h.new_lines.is_empty()) {
+            hunks.extend(open.take());
+        }
+        let h = open.get_or_insert_with(|| {
+            let (o, n) = (old.unwrap_or(usize::MAX), new.unwrap_or(usize::MAX));
+            DiffHunk {
+                old_lines: o..o,
+                new_lines: n..n,
+                old_inline_changes: Vec::new(),
+                new_inline_changes: Vec::new(),
+            }
+        });
+        if let Some(o) = old {
+            if h.old_lines.is_empty() {
+                h.old_lines = o..o;
+            }
+            h.old_lines.end = o + 1;
+            h.old_inline_changes.push(line_changes(old_inline));
+        }
+        if let Some(n) = new {
+            if h.new_lines.is_empty() {
+                h.new_lines = n..n;
+            }
+            h.new_lines.end = n + 1;
+            h.new_inline_changes.push(line_changes(new_inline));
+        }
+    }
+    hunks.extend(open);
+    hunks
+}
+
+/// Give every hunk its empty side's position (an op hunk only knows the lines it has)
+/// and inline lists as long as its ranges, then merge a pure deletion into the hunk right
+/// after it: two hunks starting at the same current line would show one ghost block only.
+fn normalize_hunks(mut hunks: Vec<DiffHunk>) -> Vec<DiffHunk> {
+    // Positions of empty sides: right after the previous hunk, in step with the lines
+    // in between (equal on both sides).
+    let (mut o_end, mut n_end) = (0usize, 0usize);
+    for h in &mut hunks {
+        if h.old_lines.start == usize::MAX {
+            let at = o_end + h.new_lines.start.saturating_sub(n_end);
+            h.old_lines = at..at;
+        }
+        if h.new_lines.start == usize::MAX {
+            let at = n_end + h.old_lines.start.saturating_sub(o_end);
+            h.new_lines = at..at;
+        }
+        h.old_inline_changes.resize(h.old_lines.len(), Vec::new());
+        h.new_inline_changes.resize(h.new_lines.len(), Vec::new());
+        o_end = h.old_lines.end;
+        n_end = h.new_lines.end;
+    }
+    let mut out: Vec<DiffHunk> = Vec::with_capacity(hunks.len());
+    for h in hunks {
+        if let Some(prev) = out.last_mut()
+            && prev.new_lines.is_empty()
+            && prev.old_lines.end == h.old_lines.start
+            && prev.new_lines.end == h.new_lines.start
+        {
+            prev.old_lines.end = h.old_lines.end;
+            prev.old_inline_changes.extend(h.old_inline_changes);
+            prev.new_lines = h.new_lines;
+            prev.new_inline_changes = h.new_inline_changes;
+            continue;
+        }
+        out.push(h);
+    }
+    out
+}
+
+/// Re-diff the changed grid tables as tables (see `table_diff`): each HEAD table paired
+/// with the current one it became is aligned cell by cell, the text between the pairs
+/// line by line as before. Returns the hunks and the tables whose columns changed.
+fn refine_tables(
+    hunks: Vec<DiffHunk>,
+    old_text: &str,
+    old_tables: &[TableInfo],
+    new_text: &str,
+    new_tables: &[TableInfo],
+) -> (Vec<DiffHunk>, Vec<TableDiff>) {
+    let (oi, ni) = (LineIndex::new(old_text), LineIndex::new(new_text));
+    let o_line_of = |b: usize| oi.line_of(b);
+    let n_line_of = |b: usize| ni.line_of(b);
+    let o_start = |l: usize| oi.start(l);
+    let n_start = |l: usize| ni.start(l);
+    let ranges = |tables: &[TableInfo], line_of: &dyn Fn(usize) -> usize| {
+        tables
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| grid_ok(t))
+            .map(|(i, t)| (i, crate::table_diff::table_lines(t, line_of)))
+            .collect::<Vec<_>>()
+    };
+    let old_ranges = ranges(old_tables, &o_line_of);
+    let new_ranges = ranges(new_tables, &n_line_of);
+    if old_ranges.is_empty() || new_ranges.is_empty() {
+        return (hunks, Vec::new());
+    }
+    let headers = |text: &str, tables: &[TableInfo], ranges: &[(usize, Range<usize>)]| {
+        ranges
+            .iter()
+            .map(|&(i, _)| {
+                tables[i]
+                    .header
+                    .cells
+                    .iter()
+                    .map(|c| text.get(c.content.clone()).unwrap_or("").trim().to_string())
+                    .collect()
+            })
+            .collect::<Vec<Vec<String>>>()
+    };
+    let pairs = pair_tables(
+        &hunks,
+        &old_ranges,
+        &new_ranges,
+        &headers(old_text, old_tables, &old_ranges),
+        &headers(new_text, new_tables, &new_ranges),
+    );
+    if pairs.is_empty() {
+        return (hunks, Vec::new());
+    }
+
+    let old_norm = normalize_for_diff(old_text);
+    let new_norm = normalize_for_diff(new_text);
+    let old_lines: Vec<&str> = old_norm.lines().collect();
+    let new_lines: Vec<&str> = new_norm.lines().collect();
+    let mut out = Vec::new();
+    let mut tables = Vec::new();
+    let (mut o, mut n) = (0usize, 0usize);
+    for (op, np) in pairs {
+        let (old_t, old_r) = (&old_tables[old_ranges[op].0], &old_ranges[op].1);
+        let (new_t, new_r) = (&new_tables[new_ranges[np].0], &new_ranges[np].1);
+        if old_r.start < o
+            || new_r.start < n
+            || old_r.end > old_lines.len()
+            || new_r.end > new_lines.len()
+        {
+            continue;
+        }
+        let old_side = TableSide {
+            text: old_text,
+            table: old_t,
+            line_of: &o_line_of,
+            line_start: &o_start,
+        };
+        let new_side = TableSide {
+            text: new_text,
+            table: new_t,
+            line_of: &n_line_of,
+            line_start: &n_start,
+        };
+        let Some((td, ops)) = crate::table_diff::align(&old_side, &new_side, word_diff_ranges)
+        else {
+            continue;
+        };
+        out.extend(segment_hunks(
+            &old_lines[o..old_r.start],
+            &new_lines[n..new_r.start],
+            o,
+            n,
+        ));
+        out.extend(ops_to_hunks(ops));
+        if td.has_column_changes() {
+            tables.push(td);
+        }
+        o = old_r.end;
+        n = new_r.end;
+    }
+    out.extend(segment_hunks(&old_lines[o..], &new_lines[n..], o, n));
+    (normalize_hunks(out), tables)
 }
 
 #[cfg(test)]
@@ -345,5 +704,73 @@ mod tests {
         assert_eq!(hunks.len(), 1, "Trailing whitespace is a real change");
         assert_eq!(hunks[0].old_lines, 1..2);
         assert_eq!(hunks[0].new_lines, 1..2);
+    }
+    fn diff_of(old: &str, new: &str) -> DiffState {
+        let mut base: crate::buffer::Buffer = old.parse().unwrap();
+        DiffState::compute(base.render_snapshot(), old, new)
+    }
+
+    #[test]
+    fn an_added_column_is_no_line_change() {
+        let old = "Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
+        let new = "Intro\n\n| A | C | B |\n|---|---|---|\n| 1 | x | 2 |\n| 3 | y | 4 |\n";
+        let d = diff_of(old, new);
+        assert!(d.hunks.is_empty(), "{:?}", d.hunks);
+        assert!(d.has_hunks(), "the column change still counts");
+        let t = d.table_at_new_line(3).expect("table diff");
+        assert!(t.is_added(1));
+        assert_eq!(t.new_lines, 2..6);
+        assert!(d.table_at_old_line(2).is_some());
+    }
+
+    #[test]
+    fn rows_changed_with_a_column_and_text_around() {
+        let old = "Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nEnd\n";
+        let new = "Intro changed\n\n| A | B | C |\n|---|---|---|\n| 1 | 2 | x |\n| 3 | 9 | y |\n| 5 | 6 | z |\n\nEnd\n";
+        let d = diff_of(old, new);
+        let spans: Vec<_> = d
+            .hunks
+            .iter()
+            .map(|h| (h.old_lines.clone(), h.new_lines.clone()))
+            .collect();
+        // The intro line; row "3 | 4" modified (its own hunk, ghost right above it); row
+        // "5 | 6" inserted after it.
+        assert_eq!(spans, vec![(0..1, 0..1), (5..6, 5..7)], "{spans:?}");
+        let h = &d.hunks[1];
+        let new_line = "| 3 | 9 | y |";
+        let marks: Vec<_> = h.new_inline_changes[0]
+            .iter()
+            .map(|c| &new_line[c.range.clone()])
+            .collect();
+        assert_eq!(marks, vec!["9"]);
+        assert_eq!(d.ghost_lines_before(5), Some(5..6));
+        assert!(d.is_addition(6));
+        assert!(!d.is_addition(4));
+    }
+
+    #[test]
+    fn a_deleted_row_before_a_modified_one_keeps_both_ghosts() {
+        let old = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
+        let new = "| A | B | C |\n|---|---|---|\n| 3 | 5 | y |\n";
+        let d = diff_of(old, new);
+        assert_eq!(d.ghost_lines_before(2), Some(2..4), "{:?}", d.hunks);
+    }
+
+    #[test]
+    fn hunks_stay_ordered_and_sized() {
+        let old = "a\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nb\nc\n";
+        let new = "\n| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n\nc\n";
+        let d = diff_of(old, new);
+        let mut prev = (0, 0);
+        for h in &d.hunks {
+            assert!(
+                h.old_lines.start >= prev.0 && h.new_lines.start >= prev.1,
+                "{:?}",
+                d.hunks
+            );
+            assert_eq!(h.old_inline_changes.len(), h.old_lines.len());
+            assert_eq!(h.new_inline_changes.len(), h.new_lines.len());
+            prev = (h.old_lines.end, h.new_lines.end);
+        }
     }
 }

@@ -24,6 +24,9 @@ pub struct MenuState {
     /// The caret is in a table: paragraph styles and block inserts are off (a table
     /// cell holds inline text only).
     pub in_table: bool,
+    /// View → Previous / Next Location have somewhere to go.
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
 }
 
 /// Lay out the menu bar in a top panel; returns the command picked this frame, if any.
@@ -124,6 +127,21 @@ pub fn menu_bar(ui: &mut egui::Ui, state: &MenuState) -> Option<Command> {
                             item(ui, "Zoom In", Command::ZoomIn, true, &mut picked);
                             item(ui, "Zoom Out", Command::ZoomOut, true, &mut picked);
                             item(ui, "Reset Zoom", Command::ResetZoom, true, &mut picked);
+                            ui.separator();
+                            item(
+                                ui,
+                                "Previous Location",
+                                Command::PrevLocation,
+                                state.can_go_back,
+                                &mut picked,
+                            );
+                            item(
+                                ui,
+                                "Next Location",
+                                Command::NextLocation,
+                                state.can_go_forward,
+                                &mut picked,
+                            );
                             ui.separator();
                             let multi = state.tab_count > 1;
                             item(ui, "Next Tab", Command::NextTab, multi, &mut picked);

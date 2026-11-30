@@ -107,6 +107,8 @@ pub mod marker;
 pub mod math;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
+#[cfg(feature = "app")]
+pub mod nav_history;
 #[cfg(feature = "editor")]
 pub mod outline;
 #[cfg(feature = "app")]
@@ -134,6 +136,7 @@ pub mod status_bar;
 #[cfg(all(feature = "app", unix, not(target_os = "macos")))]
 pub mod system_theme;
 pub mod table;
+pub mod table_diff;
 pub mod table_edit;
 pub mod text_engine;
 pub mod text_input;

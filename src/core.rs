@@ -656,7 +656,17 @@ impl Editor {
         rope.char_to_byte(ci)
     }
 
+    /// Ctrl+A: in a table cell, select the cell's text; when that is already selected
+    /// (or the cell is empty), and outside tables, the whole document.
     pub fn select_all(&mut self) {
+        let sel = &self.state.selection;
+        if let Some(cell) = self.state.table_cell_text_range(sel.head)
+            && !cell.is_empty()
+            && sel.range() != cell
+        {
+            self.state.selection = Selection::new(cell.start, cell.end);
+            return;
+        }
         self.state.selection = Selection::select_all(&self.state.buffer);
     }
 
@@ -1857,7 +1867,12 @@ impl Editor {
             .as_ref()
             .and_then(|(base_text, base_snapshot)| {
                 let current = self.state.buffer.text();
-                let state = DiffState::compute(base_snapshot.clone(), base_text, &current);
+                let state = DiffState::compute_with_tables(
+                    base_snapshot.clone(),
+                    base_text,
+                    &current,
+                    &self.state.buffer.parsed().tables,
+                );
                 state.has_hunks().then_some(state)
             });
     }
@@ -2573,6 +2588,29 @@ let code = target(); // fenced block line
 
         e.select_all();
         assert_eq!(e.selection_range(), Some(0..e.len()), "Ctrl+A selects all");
+
+        // In a table cell Ctrl+A selects the cell's text, a second press everything.
+        let text = "Intro\n\n| a | bb cc |\n|---|---|\n| d |  |\n";
+        let mut e = Editor::new(text);
+        let cell = text.find("bb").unwrap();
+        e.set_cursor(cell + 1);
+        e.select_all();
+        assert_eq!(
+            e.selection_range(),
+            Some(cell..cell + 5),
+            "Ctrl+A in a cell"
+        );
+        e.select_all();
+        assert_eq!(
+            e.selection_range(),
+            Some(0..e.len()),
+            "again: whole document"
+        );
+        // An empty cell has nothing to select: the whole document.
+        let empty = text.rfind("|  |").unwrap() + 2;
+        e.set_cursor(empty);
+        e.select_all();
+        assert_eq!(e.selection_range(), Some(0..e.len()), "empty cell");
 
         // Smart space: suppressed at line start, inserted mid-line.
         let mut e = Editor::new("hello\n");

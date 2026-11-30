@@ -117,6 +117,12 @@ reload after asking (or automatically, see the preferences); a document with uns
 changes is never overwritten without asking. Files and images can be dropped on the
 window.
 
+*View → Previous Location* (Alt+←; Cmd+[ on macOS) returns to where you were before the
+last jump, and *Next Location* (Alt+→; Cmd+]) goes forward again, as in a browser. Jumps
+are the table of contents, links and footnotes, search, a click far from the cursor and
+switching to another tab; typing and moving with the keyboard are not. A location in a
+document since closed reopens it. The history lasts until the program quits.
+
 With *Save documents automatically* (Preferences → Files) the modified documents are
 saved about a second after you stop typing, and when they are closed; a new document is
 saved by hand the first time, to give it a name.
@@ -197,7 +203,8 @@ between cells, Tab goes to the next cell (adding a row after the last one) and C
 to the cell below (adding a row after the last one). Enter starts a new line inside the
 cell: a table row is a single line of Markdown, so the break is written as `<br>`, shown
 as a line break and stepped over or deleted as one character. A `|` typed in a cell is
-escaped, so it can't split the table. A cell holds inline text only, so the paragraph
+escaped, so it can't split the table. Ctrl+A selects the cell's text (a second Ctrl+A
+the whole document). A cell holds inline text only, so the paragraph
 styles (headings, lists, quotes), code blocks and tables are off there. Columns keep their header
 on one line whenever the table fits. The context menu's *Table* submenu clears or deletes
 the table, inserts and deletes rows and columns, and aligns a column; it rewrites the
@@ -230,6 +237,9 @@ $10" stays literal). The source comes back when the cursor enters it.
 In a git repository, Markdone shows the changes since the last commit inline: added lines
 and words tinted green, deleted lines as faded ghost rows above their position, all
 rendered as Markdown (a table row keeps its cells, with the changed words marked in each).
+Tables are compared cell by cell: an added column is tinted green and a deleted one shows
+as a red ghost column where it was, so only the rows that really changed get a ghost, and
+re-padding a table is no change at all.
 A bar in the left margin groups each change, old and new versions together, and also
 marks a rendered Mermaid diagram or formula whose source changed. The diff follows edits,
 external changes and commits or branch switches live. *View → Git Differences* turns it
