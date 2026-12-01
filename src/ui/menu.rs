@@ -24,10 +24,10 @@ pub struct MenuState {
     /// The caret is in a table: paragraph styles and block inserts are off (a table
     /// cell holds inline text only).
     pub in_table: bool,
-    /// View → Previous / Next Location have somewhere to go.
+    /// View → Next / Previous Location have somewhere to go.
     pub can_go_back: bool,
     pub can_go_forward: bool,
-    /// View → Previous / Next Git Difference: the differences are shown and there are
+    /// View → Next / Previous Git Difference: the differences are shown and there are
     /// some.
     pub has_git_changes: bool,
 }
@@ -90,8 +90,8 @@ pub fn menu_bar(ui: &mut egui::Ui, state: &MenuState) -> Option<Command> {
                             ui.separator();
                             item(ui, "Find…", Command::Find, true, &mut picked);
                             item(ui, "Replace…", Command::Replace, true, &mut picked);
-                            item(ui, "Find Previous", Command::FindPrev, true, &mut picked);
                             item(ui, "Find Next", Command::FindNext, true, &mut picked);
+                            item(ui, "Find Previous", Command::FindPrev, true, &mut picked);
                             ui.separator();
                             item(ui, "Preferences…", Command::Preferences, true, &mut picked);
                         })
@@ -135,30 +135,30 @@ pub fn menu_bar(ui: &mut egui::Ui, state: &MenuState) -> Option<Command> {
                             ui.separator();
                             item(
                                 ui,
-                                "Previous Location",
-                                Command::PrevLocation,
-                                state.can_go_back,
-                                &mut picked,
-                            );
-                            item(
-                                ui,
                                 "Next Location",
                                 Command::NextLocation,
                                 state.can_go_forward,
                                 &mut picked,
                             );
+                            item(
+                                ui,
+                                "Previous Location",
+                                Command::PrevLocation,
+                                state.can_go_back,
+                                &mut picked,
+                            );
                             ui.separator();
                             item(
                                 ui,
-                                "Previous Git Difference",
-                                Command::PrevChange,
+                                "Next Git Difference",
+                                Command::NextChange,
                                 state.has_git_changes,
                                 &mut picked,
                             );
                             item(
                                 ui,
-                                "Next Git Difference",
-                                Command::NextChange,
+                                "Previous Git Difference",
+                                Command::PrevChange,
                                 state.has_git_changes,
                                 &mut picked,
                             );
