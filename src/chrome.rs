@@ -144,11 +144,18 @@ const FIND_CHIP_FONT: f32 = 13.0;
 /// Fixed width of the right-aligned label column (`Find`/`Replace`) so both rows align.
 const FIND_LABEL_SLOT: f32 = 70.0;
 
-/// The click rects of the replace row's `Replace` and `All` buttons (device px), returned
-/// so the shell can hit-test clicks on them. Only present in Replace mode.
+/// The click rects (device px) of the find bar's buttons, returned so the shell can
+/// hit-test clicks on them.
 pub struct FindButtonRects {
-    pub replace: ScreenRect,
-    pub all: ScreenRect,
+    /// The `.*` (regular expression) and `Aa` (match case) toggles.
+    pub regex: ScreenRect,
+    pub case: ScreenRect,
+    /// Previous / next match.
+    pub prev: ScreenRect,
+    pub next: ScreenRect,
+    /// The replace row's `Replace` and `All` buttons: only in Replace mode.
+    pub replace: Option<ScreenRect>,
+    pub all: Option<ScreenRect>,
 }
 
 /// Draw the bottom-docked find bar (search row, plus a replace row in Replace mode)
@@ -181,9 +188,9 @@ pub fn draw_find_bar(
     let vpad = ((bar.y1 - bar.y0) as f32 - row_h * rows) / 2.0;
     let search_top = bar.y0 as f32 + vpad;
 
-    draw_find_search_row(engine, scene, theme, find, bar, search_top, row_h, scale);
+    let mut rects = draw_find_search_row(engine, scene, theme, find, bar, search_top, row_h, scale);
     if find.mode == FindMode::Replace {
-        Some(draw_find_replace_row(
+        let (replace, all) = draw_find_replace_row(
             engine,
             scene,
             theme,
@@ -192,10 +199,11 @@ pub fn draw_find_bar(
             search_top + row_h,
             row_h,
             scale,
-        ))
-    } else {
-        None
+        );
+        rects.replace = Some(replace);
+        rects.all = Some(all);
     }
+    Some(rects)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,7 +216,7 @@ fn draw_find_search_row(
     row_top: f32,
     row_h: f32,
     scale: f32,
-) {
+) -> FindButtonRects {
     let pad = PADDING * scale;
     let gap = 10.0 * scale;
     let slot = FIND_LABEL_SLOT * scale;
@@ -217,8 +225,23 @@ fn draw_find_search_row(
 
     draw_find_label(engine, scene, theme, "Find", left, row_top, row_h, scale);
 
-    // Right block, laid out right-to-left: match count, then case + regex chips. With no
-    // matches this reads "0 / 0" (active None → 0, len 0).
+    // Right block, laid out right-to-left: next / previous match, the match count, then
+    // case + regex chips. With no matches the count reads "0 / 0" (active None → 0, len
+    // 0) and the arrows are dimmed.
+    let enabled = !find.matches.is_empty();
+    let (next_left, next) =
+        draw_find_arrow(scene, theme, false, right, row_top, row_h, enabled, scale);
+    let (prev_left, prev) = draw_find_arrow(
+        scene,
+        theme,
+        true,
+        next_left - gap * 0.3,
+        row_top,
+        row_h,
+        enabled,
+        scale,
+    );
+
     let count_str = format!(
         "{} / {}",
         find.active.map(|i| i + 1).unwrap_or(0),
@@ -235,30 +258,36 @@ fn draw_find_search_row(
         None,
         &[run],
     );
-    let count_x = right - count.width();
+    let count_x = prev_left - gap - count.width();
     engine.draw_line(
         scene,
         &count,
         (count_x, row_top + (row_h - count.height()) / 2.0),
     );
 
-    let mut rx = count_x - gap;
-    rx = draw_find_chip(
+    let case = draw_find_chip(
         engine,
         scene,
         theme,
         "Aa",
-        rx,
+        count_x - gap,
         row_top,
         row_h,
         find.case_sensitive,
         scale,
     );
-    rx -= gap * 0.5;
-    rx = draw_find_chip(
-        engine, scene, theme, ".*", rx, row_top, row_h, find.regex, scale,
+    let regex = draw_find_chip(
+        engine,
+        scene,
+        theme,
+        ".*",
+        case.x0 as f32 - gap * 0.5,
+        row_top,
+        row_h,
+        find.regex,
+        scale,
     );
-    let field_right = rx - gap;
+    let field_right = regex.x0 as f32 - gap;
 
     let field_left = left + slot + gap;
     draw_find_field(
@@ -273,6 +302,15 @@ fn draw_find_search_row(
         find.focused && find.focus == FieldFocus::Search,
         scale,
     );
+    let screen = |r: Rect| (r.x0, r.y0, r.x1, r.y1);
+    FindButtonRects {
+        regex: screen(regex),
+        case: screen(case),
+        prev,
+        next,
+        replace: None,
+        all: None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +323,7 @@ fn draw_find_replace_row(
     row_top: f32,
     row_h: f32,
     scale: f32,
-) -> FindButtonRects {
+) -> (ScreenRect, ScreenRect) {
     let pad = PADDING * scale;
     let gap = 10.0 * scale;
     let slot = FIND_LABEL_SLOT * scale;
@@ -321,7 +359,58 @@ fn draw_find_replace_row(
         find.focused && find.focus == FieldFocus::Replace,
         scale,
     );
-    FindButtonRects { replace, all }
+    (replace, all)
+}
+
+/// A square previous (`up`) / next match button drawn against its right edge `right_x`:
+/// a chevron in a neutral pill, dimmed when there is nothing to step to. Returns its
+/// left edge (for right-to-left chaining) and its click rect.
+#[allow(clippy::too_many_arguments)]
+fn draw_find_arrow(
+    scene: &mut Scene,
+    theme: &EditorTheme,
+    up: bool,
+    right_x: f32,
+    row_top: f32,
+    row_h: f32,
+    enabled: bool,
+    scale: f32,
+) -> (f32, ScreenRect) {
+    let h = row_h * 0.72;
+    let x0 = right_x - h;
+    let y0 = row_top + (row_h - h) / 2.0;
+    let rect = Rect::new(x0 as f64, y0 as f64, right_x as f64, (y0 + h) as f64);
+    let rr = RoundedRect::from_rect(rect, 4.0 * scale as f64);
+    scene.fill(
+        Fill::NonZero,
+        Affine::IDENTITY,
+        peniko_color_alpha(theme.comment, 0.10),
+        None,
+        &rr,
+    );
+    let color = if enabled {
+        peniko_color(theme.foreground)
+    } else {
+        peniko_color_alpha(theme.muted_text(), 0.5)
+    };
+    // A chevron: a quarter of the button wide each side, an eighth tall each side.
+    let (cx, cy) = ((x0 + h / 2.0) as f64, (y0 + h / 2.0) as f64);
+    let (dx, dy) = ((h * 0.25) as f64, (h * 0.125) as f64);
+    let tip = if up { -dy } else { dy };
+    let mut path = vello::kurbo::BezPath::new();
+    path.move_to((cx - dx, cy - tip));
+    path.line_to((cx, cy + tip));
+    path.line_to((cx + dx, cy - tip));
+    scene.stroke(
+        &Stroke::new(1.6 * scale as f64)
+            .with_caps(vello::kurbo::Cap::Round)
+            .with_join(vello::kurbo::Join::Round),
+        Affine::IDENTITY,
+        color,
+        None,
+        &path,
+    );
+    (x0, (rect.x0, rect.y0, rect.x1, rect.y1))
 }
 
 /// Draw a right-anchored pill: a rounded fill (+ optional border) sized to `layout` plus
@@ -444,8 +533,8 @@ fn draw_find_label(
     );
 }
 
-/// A toggle chip drawn against its right edge `right_x`; returns its left edge so the
-/// caller can chain chips right-to-left. Active chips read purple with a tinted fill.
+/// A toggle chip drawn against its right edge `right_x`; returns its rect (its `x0` is the
+/// left edge, so the caller can chain chips right-to-left). Active chips read purple with a tinted fill.
 #[allow(clippy::too_many_arguments)]
 fn draw_find_chip(
     engine: &mut TextEngine,
@@ -457,7 +546,7 @@ fn draw_find_chip(
     row_h: f32,
     active: bool,
     scale: f32,
-) -> f32 {
+) -> Rect {
     let color = if active {
         theme.purple
     } else {
@@ -490,7 +579,6 @@ fn draw_find_chip(
         None,
         scale,
     )
-    .x0 as f32
 }
 
 /// A boxed text field: a lighter (document-background) rounded fill with a border —

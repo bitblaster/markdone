@@ -54,6 +54,9 @@ pub enum Command {
     CheckForUpdates,
     Find,
     Replace,
+    /// The next / previous match of the find bar (opening it when closed).
+    FindNext,
+    FindPrev,
     ToggleOutline,
     ToggleLineNumbers,
     ToggleGitDiff,
@@ -129,6 +132,8 @@ impl Command {
             Command::ResetZoom => "Ctrl+0",
             Command::Find => "Ctrl+F",
             Command::Replace => "Ctrl+H",
+            Command::FindNext => "F3",
+            Command::FindPrev => "Shift+F3",
             Command::ToggleOutline => "Ctrl+Shift+O",
             Command::PrevLocation => "Alt+Left",
             Command::NextLocation => "Alt+Right",
@@ -154,6 +159,8 @@ impl Command {
                 Command::PrevLocation => return "Cmd+[".into(),
                 Command::NextLocation => return "Cmd+]".into(),
                 // Ctrl+↑/↓ is Mission Control's.
+                Command::FindNext => return "F3 / Cmd+G".into(),
+                Command::FindPrev => return "Shift+F3 / Cmd+Shift+G".into(),
                 Command::NextChange => return "Cmd+Option+Down".into(),
                 Command::PrevChange => return "Cmd+Option+Up".into(),
                 _ => {}
@@ -223,6 +230,62 @@ pub fn change_shortcut(
     match key {
         Key::Named(NamedKey::ArrowUp) => Some(Command::PrevChange),
         Key::Named(NamedKey::ArrowDown) => Some(Command::NextChange),
+        _ => None,
+    }
+}
+
+/// Find Next / Find Previous for a key press: F3 / Shift+F3, and on macOS also Cmd+G /
+/// Cmd+Shift+G (its usual keys: F3 is a media key there). `cmd` is Cmd (Super) on macOS.
+pub fn find_step_shortcut(
+    key: &winit::keyboard::Key,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+) -> Option<Command> {
+    use winit::keyboard::{Key, NamedKey};
+    let step = |shift| {
+        Some(if shift {
+            Command::FindPrev
+        } else {
+            Command::FindNext
+        })
+    };
+    if alt || ctrl {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::F3) if !cmd => step(shift),
+        Key::Character(c) if cfg!(target_os = "macos") && cmd && c.eq_ignore_ascii_case("g") => {
+            step(shift)
+        }
+        _ => None,
+    }
+}
+
+/// Cut / Copy / Paste for a key press: Ctrl+X / C / V, and the older Shift+Delete,
+/// Ctrl+Insert and Shift+Insert (as most Windows and Linux programs accept). `ctrl` is
+/// Ctrl or Cmd. Ctrl+Shift+C / V (Copy as HTML, Paste without style) are not these.
+pub fn clipboard_shortcut(
+    key: &winit::keyboard::Key,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<Command> {
+    use winit::keyboard::{Key, NamedKey};
+    if alt {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::Insert) if ctrl && !shift => Some(Command::Copy),
+        Key::Named(NamedKey::Insert) if shift && !ctrl => Some(Command::Paste),
+        Key::Named(NamedKey::Delete) if shift && !ctrl => Some(Command::Cut),
+        Key::Character(c) if ctrl && !shift => match c.to_ascii_lowercase().as_str() {
+            "x" => Some(Command::Cut),
+            "c" => Some(Command::Copy),
+            "v" => Some(Command::Paste),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -337,6 +400,41 @@ mod tests {
             f(&Key::Named(NamedKey::ArrowLeft), true, false, false, false),
             None
         );
+    }
+
+    #[test]
+    fn find_step_shortcuts_are_f3() {
+        use winit::keyboard::NamedKey;
+        let f3 = Key::Named(NamedKey::F3);
+        let f = find_step_shortcut;
+        assert_eq!(f(&f3, false, false, false, false), Some(Command::FindNext));
+        assert_eq!(f(&f3, false, true, false, false), Some(Command::FindPrev));
+        assert_eq!(f(&f3, true, false, false, false), None);
+        assert_eq!(f(&f3, false, false, true, false), None);
+        assert_eq!(
+            f(&ch("g"), false, false, false, true),
+            cfg!(target_os = "macos").then_some(Command::FindNext)
+        );
+    }
+
+    #[test]
+    fn clipboard_shortcuts_include_the_insert_and_delete_ones() {
+        use winit::keyboard::NamedKey;
+        let ins = Key::Named(NamedKey::Insert);
+        let del = Key::Named(NamedKey::Delete);
+        let f = clipboard_shortcut;
+        assert_eq!(f(&ins, true, false, false), Some(Command::Copy));
+        assert_eq!(f(&ins, false, true, false), Some(Command::Paste));
+        assert_eq!(f(&del, false, true, false), Some(Command::Cut));
+        assert_eq!(f(&ch("x"), true, false, false), Some(Command::Cut));
+        assert_eq!(f(&ch("C"), true, false, false), Some(Command::Copy));
+        assert_eq!(f(&ch("v"), true, false, false), Some(Command::Paste));
+        // Plain Insert / Delete, Ctrl+Delete (delete word), Ctrl+Shift+V are not these.
+        assert_eq!(f(&ins, false, false, false), None);
+        assert_eq!(f(&del, false, false, false), None);
+        assert_eq!(f(&del, true, false, false), None);
+        assert_eq!(f(&ch("v"), true, true, false), None);
+        assert_eq!(f(&ch("c"), true, false, true), None);
     }
 
     #[test]

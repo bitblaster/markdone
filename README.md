@@ -142,7 +142,8 @@ strikethrough, highlight and code and turn lines into headings, lists or quotes;
 Insert* (also in the context menu) inserts links, images, code blocks, tables and
 footnotes. Pasting rich text (from a web page or an office suite)
 converts it to Markdown; *Paste without Style* keeps the plain text, and *Copy as HTML*
-copies the rendered selection.
+copies the rendered selection. Besides Ctrl+X / C / V, the older Shift+Delete,
+Ctrl+Insert and Shift+Insert cut, copy and paste, in the document and in the find bar.
 
 Pasting an image (a screenshot, an image copied from another program) opens a dialog with
 its preview: it is saved as a PNG file, named with the date and time unless you rename
@@ -268,9 +269,11 @@ the first time it is checked, and kept in the user data folder. Checking is done
 ### Find and replace
 
 Ctrl+F opens the find bar, Ctrl+H adds the replace field. Matches highlight live with a
-count; Enter and Shift+Enter move between them. Regular expressions (Alt+R, with `$1`
-groups in the replacement) and case sensitivity (Alt+C) can be toggled; Ctrl+Enter
-replaces all matches in one undo step.
+count; Enter and Shift+Enter, the arrows next to the count and *Edit → Find Next* /
+*Find Previous* (F3 / Shift+F3; also Cmd+G / Cmd+Shift+G on macOS) move between them.
+Regular expressions (`.*` or Alt+R, with `$1` groups in the replacement) and case
+sensitivity (`Aa` or Alt+C) can be toggled; Ctrl+Enter replaces all matches in one undo
+step.
 
 ### Folding
 

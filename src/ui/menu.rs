@@ -90,6 +90,8 @@ pub fn menu_bar(ui: &mut egui::Ui, state: &MenuState) -> Option<Command> {
                             ui.separator();
                             item(ui, "Find…", Command::Find, true, &mut picked);
                             item(ui, "Replace…", Command::Replace, true, &mut picked);
+                            item(ui, "Find Previous", Command::FindPrev, true, &mut picked);
+                            item(ui, "Find Next", Command::FindNext, true, &mut picked);
                             ui.separator();
                             item(ui, "Preferences…", Command::Preferences, true, &mut picked);
                         })

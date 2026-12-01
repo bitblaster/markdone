@@ -2171,6 +2171,50 @@ impl App {
         self.show_offset(off, Reveal::Change);
     }
 
+    /// Edit → Find Next (`forward`) / Find Previous (F3 / Shift+F3, the find bar's
+    /// arrows): select the next / previous match, wrapping around; with the find bar
+    /// closed, open it. Moving far is a jump: Previous Location returns.
+    fn find_step(&mut self, forward: bool) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        let editor = &mut self.doc_engine.editor;
+        if editor.find_state().is_none() {
+            editor.open_find(false);
+            state.find_bar_h = find_bar_height(editor, state.scale);
+        } else {
+            let before = editor.state.selection;
+            let found = if forward {
+                editor.find_next()
+            } else {
+                editor.find_prev()
+            };
+            if found.is_none() {
+                state.window.request_redraw();
+                return;
+            }
+            if editor.state.selection != before {
+                let id = self.tabs[self.active_tab].id;
+                let mut from = location_of(id, editor);
+                from.offset = before.head;
+                from.line = editor.line_of(before.head);
+                record_if_far(&mut self.nav, from, &location_of(id, editor));
+            }
+        }
+        let (w, vh, scale) = state.viewport();
+        apply_edit_effects(
+            &mut self.doc_engine,
+            &mut self.hovered,
+            &self.runtime,
+            &self.proxy,
+            None,
+            &state.window,
+            w,
+            scale,
+            vh,
+        );
+    }
+
     /// Put the caret at buffer offset `off` (unfolding what hides it) and bring its line
     /// into view as `reveal` says.
     fn show_offset(&mut self, off: usize, reveal: Reveal) {
@@ -3315,6 +3359,10 @@ impl App {
             }
             Command::NextChange | Command::PrevChange => {
                 self.go_to_git_change(cmd == Command::NextChange);
+                return;
+            }
+            Command::FindNext | Command::FindPrev => {
+                self.find_step(cmd == Command::FindNext);
                 return;
             }
             Command::PrevLocation | Command::NextLocation => {
@@ -5630,12 +5678,24 @@ impl ApplicationHandler<WritEvent> for App {
                     false
                 };
 
-                // Find-bar Replace/All button click (only present in Replace mode).
+                // Find-bar buttons: previous / next match, the `.*` and `Aa` toggles, and
+                // (Replace mode) Replace / All.
                 if let Some(rects) = self.find_btn_rects.as_ref() {
-                    let hit_all = rect_contains(&rects.all, self.mouse_pos);
-                    let hit_replace = rect_contains(&rects.replace, self.mouse_pos);
-                    if hit_all || hit_replace {
-                        if hit_all {
+                    let hit = |r: &ScreenRect| rect_contains(r, self.mouse_pos);
+                    let hit_opt = |r: &Option<ScreenRect>| r.as_ref().is_some_and(hit);
+                    if hit(&rects.prev) || hit(&rects.next) {
+                        let forward = hit(&rects.next);
+                        self.find_step(forward);
+                        return;
+                    }
+                    let (hit_regex, hit_case) = (hit(&rects.regex), hit(&rects.case));
+                    let (hit_all, hit_replace) = (hit_opt(&rects.all), hit_opt(&rects.replace));
+                    if hit_regex || hit_case || hit_all || hit_replace {
+                        if hit_regex {
+                            self.doc_engine.editor.find_toggle_regex();
+                        } else if hit_case {
+                            self.doc_engine.editor.find_toggle_case();
+                        } else if hit_all {
                             self.doc_engine.editor.find_replace_all();
                         } else {
                             self.doc_engine.editor.find_replace_current();
@@ -5875,6 +5935,17 @@ impl ApplicationHandler<WritEvent> for App {
                     self.modifiers.super_key(),
                 ) {
                     self.run_command(change_cmd, event_loop);
+                    return;
+                }
+                // Find Next / Previous: F3 / Shift+F3 (macOS also Cmd+G / Cmd+Shift+G).
+                if let Some(find_cmd) = crate::commands::find_step_shortcut(
+                    &event.logical_key,
+                    self.modifiers.control_key(),
+                    self.modifiers.shift_key(),
+                    self.modifiers.alt_key(),
+                    self.modifiers.super_key(),
+                ) {
+                    self.run_command(find_cmd, event_loop);
                     return;
                 }
                 if event.logical_key == Key::Named(NamedKey::F5) {
@@ -6130,8 +6201,17 @@ impl ApplicationHandler<WritEvent> for App {
                             reveal_find_match = true;
                         }
                         _ => {
-                            let ctrl_v = cmd
+                            // Ctrl+Shift+V (Paste without Style) pastes plain text here too.
+                            let plain_paste = cmd
+                                && shift
                                 && matches!(&event.logical_key, Key::Character(c) if c.as_str().eq_ignore_ascii_case("v"));
+                            let clip = crate::commands::clipboard_shortcut(
+                                &event.logical_key,
+                                cmd,
+                                shift,
+                                alt,
+                            )
+                            .or(plain_paste.then_some(Command::Paste));
                             let to_replace = self
                                 .doc_engine
                                 .editor
@@ -6142,7 +6222,7 @@ impl ApplicationHandler<WritEvent> for App {
                                 .editor
                                 .find_state()
                                 .map(|find| find.search.text().to_owned());
-                            if ctrl_v {
+                            if clip == Some(Command::Paste) {
                                 // Read the clipboard first, then insert — keeps the
                                 // clipboard borrow disjoint from the editor's.
                                 let text = self
@@ -6159,6 +6239,29 @@ impl ApplicationHandler<WritEvent> for App {
                                         find.search.insert(&text);
                                     }
                                 }
+                            } else if let Some(copy) = clip
+                                && let Some(find) = self.doc_engine.editor.find_state_mut()
+                                && let field = if to_replace {
+                                    &mut find.replace
+                                } else {
+                                    &mut find.search
+                                }
+                                && let Some(selected) = field.selected_text()
+                            {
+                                // Copy / Cut the field's selection (without one, Shift+Delete
+                                // falls through to deleting forward below).
+                                if let Some(cb) = self.clipboard.as_mut()
+                                    && let Err(error) = cb.set_text(selected)
+                                {
+                                    eprintln!("[markdone] failed to copy selection: {error}");
+                                }
+                                if copy == Command::Cut {
+                                    field.delete_selection();
+                                }
+                            } else if clip.is_some()
+                                && !matches!(&event.logical_key, Key::Named(NamedKey::Delete))
+                            {
+                                // Copy / Cut with nothing selected: nothing to do.
                             } else if let Some(find) = self.doc_engine.editor.find_state_mut() {
                                 let field = if to_replace {
                                     &mut find.replace
@@ -6206,6 +6309,22 @@ impl ApplicationHandler<WritEvent> for App {
                     }
                     // Swallow unconditionally: no key reaches the buffer while open.
                     state.window.request_redraw();
+                    return;
+                }
+
+                // Shift+Insert / Ctrl+Insert / Shift+Delete: Paste / Copy / Cut. Copy and
+                // Cut need a selection; without one Shift+Delete deletes forward as before.
+                if let Key::Named(NamedKey::Insert | NamedKey::Delete) = &event.logical_key
+                    && let Some(clip_cmd) = crate::commands::clipboard_shortcut(
+                        &event.logical_key,
+                        cmd,
+                        self.modifiers.shift_key(),
+                        self.modifiers.alt_key(),
+                    )
+                    && (clip_cmd == Command::Paste
+                        || self.doc_engine.editor.selected_text().is_some())
+                {
+                    self.run_command(clip_cmd, event_loop);
                     return;
                 }
 

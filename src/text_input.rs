@@ -60,6 +60,11 @@ impl TextField {
         }
     }
 
+    /// The selected text, if any.
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selected_range().map(|r| &self.text[r])
+    }
+
     pub fn set_text(&mut self, s: &str) {
         self.text.clear();
         self.text.push_str(s);
