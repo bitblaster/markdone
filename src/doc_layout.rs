@@ -2819,6 +2819,13 @@ impl DocLayout {
         (line < self.layouts.len()).then(|| self.real_top(line) - self.scroll_y)
     }
 
+    /// Screen y (device px) of the top of line `line`'s block: above its text, the
+    /// deleted (ghost) lines the git diff draws before it (else the same as
+    /// [`DocLayout::line_top_screen`]).
+    pub fn line_block_top_screen(&self, line: usize) -> Option<f32> {
+        (line < self.layouts.len()).then(|| self.tops[line] - self.scroll_y)
+    }
+
     /// Height (device px) of line `i`'s laid-out text block, for vertically centering
     /// gutter affordances against it. Zero for estimated/hidden lines.
     pub fn line_text_height(&self, line: usize) -> f32 {

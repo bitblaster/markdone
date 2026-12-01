@@ -991,6 +991,17 @@ fn location_of(tab: u64, editor: &Editor) -> Location {
     }
 }
 
+/// How [`App::show_offset`] brings the caret's line into view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reveal {
+    /// Pinned to the top of the view.
+    Top,
+    /// Only when off screen, then a third of the way down.
+    IfHidden,
+    /// As `IfHidden`, with the deleted (ghost) lines drawn above it: a Git change.
+    Change,
+}
+
 /// A click or a search moves the caret by this many lines or more (or to another
 /// document) to count as a jump for Previous Location.
 const NAV_MIN_LINES: usize = 10;
@@ -2130,13 +2141,39 @@ impl App {
         if from.line != self.doc_engine.editor.line_of(off) {
             self.record_jump_from(from);
         }
-        self.show_offset(off, true);
+        self.show_offset(off, Reveal::Top);
+    }
+
+    /// View → Next (`forward`) / Previous Git Difference: the caret to the start of the
+    /// next / previous change, wrapping around the document, with its deleted (ghost)
+    /// lines in view. Only while the differences are shown. A jump: Previous Location
+    /// comes back.
+    fn go_to_git_change(&mut self, forward: bool) {
+        if !self.prefs.git_diff {
+            return;
+        }
+        let editor = &self.doc_engine.editor;
+        let Some(diff) = editor.diff_state() else {
+            return;
+        };
+        let line = editor.line_of(editor.cursor_position());
+        let Some(target) = diff.change_from(line, forward) else {
+            return;
+        };
+        // A deletion at the end of the text starts one past its last line.
+        let buffer = &editor.state.buffer;
+        let target = target.min(buffer.line_count().saturating_sub(1));
+        let off = buffer.line_to_byte(target);
+        let from = self.current_location();
+        if from.line != target {
+            self.record_jump_from(from);
+        }
+        self.show_offset(off, Reveal::Change);
     }
 
     /// Put the caret at buffer offset `off` (unfolding what hides it) and bring its line
-    /// into view: pinned to the top with `pin_top`, else only when it is off screen (then
-    /// a third of the way down).
-    fn show_offset(&mut self, off: usize, pin_top: bool) {
+    /// into view as `reveal` says.
+    fn show_offset(&mut self, off: usize, reveal: Reveal) {
         let Some(state) = self.state.as_ref() else {
             return;
         };
@@ -2149,13 +2186,21 @@ impl App {
         }
         let place = |doc: &mut DocLayout| {
             let line = doc.line_of(off);
-            if pin_top {
+            if reveal == Reveal::Top {
                 doc.scroll_line_to_top(line, vh);
                 return;
             }
-            let visible = doc
-                .line_top_screen(line)
-                .is_some_and(|top| top >= 0.0 && top + doc.line_text_height(line).max(1.0) <= vh);
+            // A change counts the deleted (ghost) lines drawn above its first line.
+            let top = if reveal == Reveal::Change {
+                doc.line_block_top_screen(line)
+            } else {
+                doc.line_top_screen(line)
+            };
+            let visible = top
+                .zip(doc.line_top_screen(line))
+                .is_some_and(|(top, text)| {
+                    top >= 0.0 && text + doc.line_text_height(line).max(1.0) <= vh
+                });
             if !visible {
                 doc.scroll_line_to_top(line, vh);
                 doc.scroll_y = (doc.scroll_y - vh / 3.0).max(0.0);
@@ -2242,7 +2287,7 @@ impl App {
         let off = target.offset.min(rope.len_bytes());
         let off = rope.char_to_byte(rope.byte_to_char(off));
         if off != self.doc_engine.editor.cursor_position() {
-            self.show_offset(off, false);
+            self.show_offset(off, Reveal::IfHidden);
         }
         true
     }
@@ -3267,6 +3312,10 @@ impl App {
                 self.doc_engine.editor.toggle_outline();
                 let (w, vh, scale) = state.viewport();
                 self.doc_engine.rebuild_preserving_scroll(w, scale, vh);
+            }
+            Command::NextChange | Command::PrevChange => {
+                self.go_to_git_change(cmd == Command::NextChange);
+                return;
             }
             Command::PrevLocation | Command::NextLocation => {
                 self.navigate(cmd == Command::PrevLocation);
@@ -5817,6 +5866,17 @@ impl ApplicationHandler<WritEvent> for App {
                 // Application commands: Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S
                 // save as, Ctrl+W close tab, Ctrl+Q quit (the last two ask about unsaved
                 // changes).
+                // Next / Previous Git Difference: Ctrl+↓ / Ctrl+↑ (macOS: Cmd+Option+↓/↑).
+                if let Some(change_cmd) = crate::commands::change_shortcut(
+                    &event.logical_key,
+                    self.modifiers.control_key(),
+                    self.modifiers.shift_key(),
+                    self.modifiers.alt_key(),
+                    self.modifiers.super_key(),
+                ) {
+                    self.run_command(change_cmd, event_loop);
+                    return;
+                }
                 if event.logical_key == Key::Named(NamedKey::F5) {
                     self.run_command(Command::Reload, event_loop);
                     return;
@@ -6536,6 +6596,12 @@ impl ApplicationHandler<WritEvent> for App {
                     in_table: self.doc_engine.editor.in_table(),
                     can_go_back: self.nav.can_go_back(),
                     can_go_forward: self.nav.can_go_forward(),
+                    has_git_changes: self.prefs.git_diff
+                        && self
+                            .doc_engine
+                            .editor
+                            .diff_state()
+                            .is_some_and(crate::diff::DiffState::has_hunks),
                     tab_count: self.tabs.len(),
                     recent: self
                         .session

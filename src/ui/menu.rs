@@ -27,6 +27,9 @@ pub struct MenuState {
     /// View → Previous / Next Location have somewhere to go.
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// View → Previous / Next Git Difference: the differences are shown and there are
+    /// some.
+    pub has_git_changes: bool,
 }
 
 /// Lay out the menu bar in a top panel; returns the command picked this frame, if any.
@@ -140,6 +143,21 @@ pub fn menu_bar(ui: &mut egui::Ui, state: &MenuState) -> Option<Command> {
                                 "Next Location",
                                 Command::NextLocation,
                                 state.can_go_forward,
+                                &mut picked,
+                            );
+                            ui.separator();
+                            item(
+                                ui,
+                                "Previous Git Difference",
+                                Command::PrevChange,
+                                state.has_git_changes,
+                                &mut picked,
+                            );
+                            item(
+                                ui,
+                                "Next Git Difference",
+                                Command::NextChange,
+                                state.has_git_changes,
                                 &mut picked,
                             );
                             ui.separator();

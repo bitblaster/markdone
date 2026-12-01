@@ -87,6 +87,46 @@ impl DiffState {
         !self.hunks.is_empty() || !self.tables.is_empty()
     }
 
+    /// The current lines where each change starts, ascending: View → Next / Previous Git
+    /// Difference stops there. A change is a run of touching hunks (a deletion's ghost
+    /// lines sit before its start line) or a whole column-changed table, so the rows of
+    /// one edit are one stop. A deletion at the end of the text starts one past its last
+    /// line.
+    pub fn change_starts(&self) -> Vec<usize> {
+        let mut blocks: Vec<Range<usize>> = self
+            .hunks
+            .iter()
+            .map(|h| h.new_lines.clone())
+            .chain(self.tables.iter().map(|t| t.new_lines.clone()))
+            .collect();
+        blocks.sort_by_key(|r| (r.start, r.end));
+        let mut starts = Vec::new();
+        let mut end = None;
+        for r in blocks {
+            match end {
+                Some(e) if r.start <= e => end = Some(e.max(r.end)),
+                _ => {
+                    starts.push(r.start);
+                    end = Some(r.end);
+                }
+            }
+        }
+        starts
+    }
+
+    /// The start line of the change after (`forward`) or before the caret's line `line`,
+    /// wrapping around the document; `None` without changes. From inside a change,
+    /// going back lands on its own start.
+    pub fn change_from(&self, line: usize, forward: bool) -> Option<usize> {
+        let starts = self.change_starts();
+        let target = if forward {
+            starts.iter().find(|&&s| s > line).or(starts.first())
+        } else {
+            starts.iter().rev().find(|&&s| s < line).or(starts.last())
+        };
+        target.copied()
+    }
+
     /// The column-changed table at current line `line`, if any.
     pub fn table_at_new_line(&self, line: usize) -> Option<&TableDiff> {
         self.tables.iter().find(|t| t.new_lines.contains(&line))
@@ -772,5 +812,32 @@ mod tests {
             assert_eq!(h.new_inline_changes.len(), h.new_lines.len());
             prev = (h.old_lines.end, h.new_lines.end);
         }
+    }
+
+    #[test]
+    fn changes_are_runs_of_touching_hunks() {
+        // Line 1 changed and line 2 deleted (one change), line 5 added, the last deleted.
+        let old = "a\nb\nc\nd\ne\nf\ng\n";
+        let new = "a\nB\nd\ne\nnew\nf\n";
+        let d = diff_of(old, new);
+        assert_eq!(d.change_starts(), vec![1, 4, 6]);
+        assert_eq!(d.change_from(0, true), Some(1));
+        assert_eq!(d.change_from(1, true), Some(4));
+        assert_eq!(d.change_from(5, true), Some(6));
+        // Past the last change, forward wraps to the first.
+        assert_eq!(d.change_from(6, true), Some(1));
+        // Back from inside a change: its own start; from the first change: wraps.
+        assert_eq!(d.change_from(2, false), Some(1));
+        assert_eq!(d.change_from(4, false), Some(1));
+        assert_eq!(d.change_from(1, false), Some(6));
+        assert!(diff_of(old, old).change_from(0, true).is_none());
+    }
+
+    #[test]
+    fn a_column_changed_table_is_one_change() {
+        let old = "Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nEnd\n";
+        let new = "Intro\n\n| A | C | B |\n|---|---|---|\n| 1 | x | 2 |\n| 3 | y | 4 |\n\nEnd!\n";
+        let d = diff_of(old, new);
+        assert_eq!(d.change_starts(), vec![2, 7]);
     }
 }

@@ -243,7 +243,9 @@ re-padding a table is no change at all.
 A bar in the left margin groups each change, old and new versions together, and also
 marks a rendered Mermaid diagram or formula whose source changed. The diff follows edits,
 external changes and commits or branch switches live. *View → Git Differences* turns it
-off.
+off. *View → Next Git Difference* (Ctrl+↓; Cmd+Option+↓ on macOS) and *Previous Git
+Difference* (Ctrl+↑; Cmd+Option+↑) move the cursor from change to change, wrapping around the
+document; each move is a jump, so *Previous Location* returns to where you were.
 
 ![Inline git diff: deleted lines as red rows, added lines and words in green](assets/diff.png)
 

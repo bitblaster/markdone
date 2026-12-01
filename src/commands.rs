@@ -68,6 +68,9 @@ pub enum Command {
     PrevLocation,
     /// Forward again, undoing a Previous Location.
     NextLocation,
+    /// The caret to the next / previous Git difference (with View → Git Differences on).
+    NextChange,
+    PrevChange,
     NextTab,
     PrevTab,
     /// Tab-strip actions, by tab index.
@@ -129,6 +132,8 @@ impl Command {
             Command::ToggleOutline => "Ctrl+Shift+O",
             Command::PrevLocation => "Alt+Left",
             Command::NextLocation => "Alt+Right",
+            Command::NextChange => "Ctrl+Down",
+            Command::PrevChange => "Ctrl+Up",
             Command::NextTab => "Ctrl+Tab",
             Command::PrevTab => "Ctrl+Shift+Tab",
             _ => "",
@@ -148,6 +153,9 @@ impl Command {
             match self {
                 Command::PrevLocation => return "Cmd+[".into(),
                 Command::NextLocation => return "Cmd+]".into(),
+                // Ctrl+↑/↓ is Mission Control's.
+                Command::NextChange => return "Cmd+Option+Down".into(),
+                Command::PrevChange => return "Cmd+Option+Up".into(),
                 _ => {}
             }
         }
@@ -189,6 +197,32 @@ pub fn location_shortcut(
     match key {
         Key::Named(NamedKey::ArrowLeft) => Some(Command::PrevLocation),
         Key::Named(NamedKey::ArrowRight) => Some(Command::NextLocation),
+        _ => None,
+    }
+}
+
+/// Next / Previous Git Difference for a key press: Ctrl+↓ / Ctrl+↑ (alone) on Windows
+/// and Linux; Cmd+Option+↓ / Cmd+Option+↑ on macOS, where Ctrl+↑/↓ belongs to Mission
+/// Control. `cmd` is Cmd (Super) on macOS; `ctrl` is Ctrl.
+pub fn change_shortcut(
+    key: &winit::keyboard::Key,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    cmd: bool,
+) -> Option<Command> {
+    use winit::keyboard::{Key, NamedKey};
+    let ours = if cfg!(target_os = "macos") {
+        cmd && alt && !ctrl && !shift
+    } else {
+        ctrl && !alt && !shift && !cmd
+    };
+    if !ours {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::ArrowUp) => Some(Command::PrevChange),
+        Key::Named(NamedKey::ArrowDown) => Some(Command::NextChange),
         _ => None,
     }
 }
@@ -281,6 +315,28 @@ mod tests {
         assert_eq!(f(&left, true, false, true, false), None);
         assert_eq!(f(&left, false, true, true, false), None);
         assert_eq!(f(&ch("["), false, false, true, false), None);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn change_shortcuts_are_bare_ctrl_arrows() {
+        use winit::keyboard::NamedKey;
+        let up = Key::Named(NamedKey::ArrowUp);
+        let down = Key::Named(NamedKey::ArrowDown);
+        let f = change_shortcut;
+        assert_eq!(f(&up, true, false, false, false), Some(Command::PrevChange));
+        assert_eq!(
+            f(&down, true, false, false, false),
+            Some(Command::NextChange)
+        );
+        // Plain arrows move the caret; Ctrl+Shift+arrows extend the selection.
+        assert_eq!(f(&up, false, false, false, false), None);
+        assert_eq!(f(&up, true, true, false, false), None);
+        assert_eq!(f(&down, true, false, true, false), None);
+        assert_eq!(
+            f(&Key::Named(NamedKey::ArrowLeft), true, false, false, false),
+            None
+        );
     }
 
     #[test]
