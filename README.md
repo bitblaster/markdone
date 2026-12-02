@@ -117,11 +117,14 @@ reload after asking (or automatically, see the preferences); a document with uns
 changes is never overwritten without asking. Files and images can be dropped on the
 window.
 
-*View → Previous Location* (Alt+←; Cmd+[ on macOS) returns to where you were before the
-last jump, and *Next Location* (Alt+→; Cmd+]) goes forward again, as in a browser. Jumps
+*View → Previous Location* (Alt+←; Ctrl+← on macOS) returns to where you were before the
+last jump, and *Next Location* (Alt+→; Ctrl+→) goes forward again, as in a browser. Jumps
 are the table of contents, links and footnotes, search, a click far from the cursor and
 switching to another tab; typing and moving with the keyboard are not. A location in a
-document since closed reopens it. The history lasts until the program quits.
+document since closed reopens it. The history lasts until the program quits. On macOS,
+Ctrl+←/→ also switch Spaces by default: turn off *Move left / right a space* in
+*System Settings → Keyboard → Keyboard Shortcuts → Mission Control* for Markdone to get
+them.
 
 With *Save documents automatically* (Preferences → Files) the modified documents are
 saved about a second after you stop typing, and when they are closed; a new document is
@@ -244,9 +247,10 @@ re-padding a table is no change at all.
 A bar in the left margin groups each change, old and new versions together, and also
 marks a rendered Mermaid diagram or formula whose source changed. The diff follows edits,
 external changes and commits or branch switches live. *View → Git Differences* turns it
-off. *View → Next Git Difference* (Ctrl+↓; Cmd+Option+↓ on macOS) and *Previous Git
-Difference* (Ctrl+↑; Cmd+Option+↑) move the cursor from change to change, wrapping around the
-document; each move is a jump, so *Previous Location* returns to where you were.
+off. *View → Next Git Difference* (Ctrl+↓; Cmd+↓ on macOS) and *Previous Git
+Difference* (Ctrl+↑; Cmd+↑) move the cursor from change to change, wrapping around the
+document; each move is a jump, so *Previous Location* returns to where you were. On
+macOS, with Git differences off, Cmd+↑/↓ go to the document start / end as usual.
 
 ![Inline git diff: deleted lines as red rows, added lines and words in green](assets/diff.png)
 

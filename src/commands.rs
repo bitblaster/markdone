@@ -152,17 +152,16 @@ impl Command {
     /// Ctrl, the key it uses on every platform (as browsers do).
     pub fn shortcut_label(self) -> std::borrow::Cow<'static, str> {
         let label = self.shortcut();
-        // Option+←/→ moves by word on macOS: locations use Cmd+[ / Cmd+] there, as
-        // browsers and Finder do.
+        // Option+←/→ moves by word on macOS: locations use Ctrl+←/→ there; Ctrl+↑/↓ is
+        // Mission Control's, so Git differences use Cmd+↑/↓.
         if cfg!(target_os = "macos") {
             match self {
-                Command::PrevLocation => return "Cmd+[".into(),
-                Command::NextLocation => return "Cmd+]".into(),
-                // Ctrl+↑/↓ is Mission Control's.
+                Command::PrevLocation => return "Ctrl+Left".into(),
+                Command::NextLocation => return "Ctrl+Right".into(),
                 Command::FindNext => return "F3 / Cmd+G".into(),
                 Command::FindPrev => return "Shift+F3 / Cmd+Shift+G".into(),
-                Command::NextChange => return "Cmd+Option+Down".into(),
-                Command::PrevChange => return "Cmd+Option+Up".into(),
+                Command::NextChange => return "Cmd+Down".into(),
+                Command::PrevChange => return "Cmd+Up".into(),
                 _ => {}
             }
         }
@@ -178,8 +177,8 @@ impl Command {
 }
 
 /// Previous / Next Location for a key press: Alt+← / Alt+→ (alone) on Windows and
-/// Linux; Cmd+[ / Cmd+] on macOS, where Option+←/→ moves by word. `cmd` is Cmd (Super)
-/// on macOS; `ctrl` is Ctrl.
+/// Linux; Ctrl+← / Ctrl+→ (alone) on macOS, where Option+←/→ moves by word. `cmd` is Cmd
+/// (Super) on macOS; `ctrl` is Ctrl.
 pub fn location_shortcut(
     key: &winit::keyboard::Key,
     ctrl: bool,
@@ -188,17 +187,12 @@ pub fn location_shortcut(
     cmd: bool,
 ) -> Option<Command> {
     use winit::keyboard::{Key, NamedKey};
-    if cfg!(target_os = "macos") {
-        if !cmd || ctrl || alt || shift {
-            return None;
-        }
-        return match key {
-            Key::Character(c) if c.as_str() == "[" => Some(Command::PrevLocation),
-            Key::Character(c) if c.as_str() == "]" => Some(Command::NextLocation),
-            _ => None,
-        };
-    }
-    if !alt || ctrl || shift || cmd {
+    let ours = if cfg!(target_os = "macos") {
+        ctrl && !alt && !shift && !cmd
+    } else {
+        alt && !ctrl && !shift && !cmd
+    };
+    if !ours {
         return None;
     }
     match key {
@@ -209,8 +203,8 @@ pub fn location_shortcut(
 }
 
 /// Next / Previous Git Difference for a key press: Ctrl+↓ / Ctrl+↑ (alone) on Windows
-/// and Linux; Cmd+Option+↓ / Cmd+Option+↑ on macOS, where Ctrl+↑/↓ belongs to Mission
-/// Control. `cmd` is Cmd (Super) on macOS; `ctrl` is Ctrl.
+/// and Linux; Cmd+↓ / Cmd+↑ (alone) on macOS, where Ctrl+↑/↓ belongs to Mission Control.
+/// `cmd` is Cmd (Super) on macOS; `ctrl` is Ctrl.
 pub fn change_shortcut(
     key: &winit::keyboard::Key,
     ctrl: bool,
@@ -220,7 +214,7 @@ pub fn change_shortcut(
 ) -> Option<Command> {
     use winit::keyboard::{Key, NamedKey};
     let ours = if cfg!(target_os = "macos") {
-        cmd && alt && !ctrl && !shift
+        cmd && !alt && !ctrl && !shift
     } else {
         ctrl && !alt && !shift && !cmd
     };
@@ -400,6 +394,45 @@ mod tests {
             f(&Key::Named(NamedKey::ArrowLeft), true, false, false, false),
             None
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_location_shortcuts_are_bare_ctrl_arrows() {
+        use winit::keyboard::NamedKey;
+        let left = Key::Named(NamedKey::ArrowLeft);
+        let right = Key::Named(NamedKey::ArrowRight);
+        let f = location_shortcut;
+        assert_eq!(
+            f(&left, true, false, false, false),
+            Some(Command::PrevLocation)
+        );
+        assert_eq!(
+            f(&right, true, false, false, false),
+            Some(Command::NextLocation)
+        );
+        // Option+arrows move by word, Cmd+arrows to the line boundary.
+        assert_eq!(f(&left, false, false, true, false), None);
+        assert_eq!(f(&left, false, false, false, true), None);
+        assert_eq!(f(&left, true, true, false, false), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_change_shortcuts_are_bare_cmd_arrows() {
+        use winit::keyboard::NamedKey;
+        let up = Key::Named(NamedKey::ArrowUp);
+        let down = Key::Named(NamedKey::ArrowDown);
+        let f = change_shortcut;
+        assert_eq!(f(&up, false, false, false, true), Some(Command::PrevChange));
+        assert_eq!(
+            f(&down, false, false, false, true),
+            Some(Command::NextChange)
+        );
+        // Cmd+Shift+arrows select to the document boundary; Ctrl+arrows are the system's.
+        assert_eq!(f(&up, false, true, false, true), None);
+        assert_eq!(f(&up, true, false, false, false), None);
+        assert_eq!(f(&down, false, false, true, true), None);
     }
 
     #[test]
