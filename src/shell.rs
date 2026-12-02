@@ -5991,7 +5991,7 @@ impl ApplicationHandler<WritEvent> for App {
                         return;
                     }
                 }
-                // Previous / Next Location: Alt+← / Alt+→ (macOS: Ctrl+← / Ctrl+→).
+                // Previous / Next Location: Alt+← / Alt+→ (macOS: Ctrl+Cmd+← / →).
                 if let Some(nav_cmd) = crate::commands::location_shortcut(
                     &event.logical_key,
                     self.modifiers.control_key(),
