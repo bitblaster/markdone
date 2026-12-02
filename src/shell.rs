@@ -5926,14 +5926,18 @@ impl ApplicationHandler<WritEvent> for App {
                 // Application commands: Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S
                 // save as, Ctrl+W close tab, Ctrl+Q quit (the last two ask about unsaved
                 // changes).
-                // Next / Previous Git Difference: Ctrl+↓ / Ctrl+↑ (macOS: Cmd+Option+↓/↑).
-                if let Some(change_cmd) = crate::commands::change_shortcut(
-                    &event.logical_key,
-                    self.modifiers.control_key(),
-                    self.modifiers.shift_key(),
-                    self.modifiers.alt_key(),
-                    self.modifiers.super_key(),
-                ) {
+                // Next / Previous Git Difference: Ctrl+↓ / Ctrl+↑ (macOS: Cmd+↓/↑). On macOS
+                // Cmd+↑/↓ is also the document start / end: with Git differences off, it
+                // stays that.
+                if (!cfg!(target_os = "macos") || self.prefs.git_diff)
+                    && let Some(change_cmd) = crate::commands::change_shortcut(
+                        &event.logical_key,
+                        self.modifiers.control_key(),
+                        self.modifiers.shift_key(),
+                        self.modifiers.alt_key(),
+                        self.modifiers.super_key(),
+                    )
+                {
                     self.run_command(change_cmd, event_loop);
                     return;
                 }
@@ -5987,7 +5991,7 @@ impl ApplicationHandler<WritEvent> for App {
                         return;
                     }
                 }
-                // Previous / Next Location: Alt+← / Alt+→ (macOS: Cmd+[ / Cmd+]).
+                // Previous / Next Location: Alt+← / Alt+→ (macOS: Ctrl+← / Ctrl+→).
                 if let Some(nav_cmd) = crate::commands::location_shortcut(
                     &event.logical_key,
                     self.modifiers.control_key(),
