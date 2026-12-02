@@ -8,7 +8,9 @@
 //! (now unlinked) copy. Windows can't replace or delete a running executable, but it can
 //! rename it: the running one moves aside to `markdone.exe.<n>.old` (deleted by the next
 //! launch, see [`cleanup`]) and the new one takes its name. On macOS the bundle's
-//! `Info.plist` is replaced too, so Finder shows the new version.
+//! `Info.plist` is replaced too, so Finder shows the new version, and so is the bundle's
+//! resource seal (`_CodeSignature/CodeResources`): the new executable's ad-hoc signature
+//! covers both, and the bundle would no longer verify with the old ones.
 //!
 //! Where the program's folder isn't writable (a system-wide install), nothing can be
 //! installed: [`install_problem`] says why, and the user gets the download page instead.
@@ -188,7 +190,7 @@ pub fn install_problem(release: &Release) -> Option<String> {
     };
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut dirs = vec![dir.to_path_buf()];
-    // macOS: the bundle's Info.plist is replaced too.
+    // macOS: the bundle's Info.plist and signature files are replaced too.
     #[cfg(target_os = "macos")]
     if let Some(bundle) = bundle_of(exe) {
         dirs.push(bundle.join("Contents"));
@@ -270,12 +272,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// What an archive provides: the executable, and (macOS) the bundle's `Info.plist`.
+/// What an archive provides: the executable, and (macOS) the other bundle files that
+/// change with it, by their path under `Markdone.app/Contents`.
 struct Files {
     exe: Vec<u8>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    plist: Option<Vec<u8>>,
+    bundle: Vec<(&'static str, Vec<u8>)>,
 }
+
+/// The bundle files an update replaces besides the executable (paths under `Contents`):
+/// the version Finder shows, and the resource seal the executable's signature covers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BUNDLE_FILES: [&str; 2] = ["Info.plist", "_CodeSignature/CodeResources"];
 
 /// The executable from a Linux release archive: `markdone-<tag>-<target>/markdone`.
 #[cfg(target_os = "linux")]
@@ -291,56 +299,71 @@ fn extract(bytes: &[u8]) -> Result<Files, String> {
         {
             let mut exe = Vec::new();
             entry.read_to_end(&mut exe).map_err(|e| e.to_string())?;
-            return Ok(Files { exe, plist: None });
+            return Ok(Files {
+                exe,
+                bundle: Vec::new(),
+            });
         }
     }
     Err("the package has no markdone executable".into())
 }
 
-/// The executable (and on macOS the bundle's `Info.plist`) from a zip release archive.
+/// The executable (and on macOS the other bundle files, see [`BUNDLE_FILES`]) from a zip
+/// release archive.
 #[cfg(not(target_os = "linux"))]
 fn extract(bytes: &[u8]) -> Result<Files, String> {
-    let (exe_suffix, plist_suffix) = if cfg!(windows) {
-        ("/markdone.exe", None)
+    const CONTENTS: &str = "/Markdone.app/Contents/";
+    let exe_suffix = if cfg!(windows) {
+        "/markdone.exe"
     } else {
-        (
-            "/Markdone.app/Contents/MacOS/markdone",
-            Some("/Markdone.app/Contents/Info.plist"),
-        )
+        "/Markdone.app/Contents/MacOS/markdone"
     };
     let mut archive =
         zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut exe = None;
-    let mut plist = None;
+    let mut bundle = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
         if !file.is_file() {
             continue;
         }
         let name = file.name().map_err(|e| e.to_string())?.into_owned();
-        let slot = if name.ends_with(exe_suffix) {
-            &mut exe
-        } else if plist_suffix.is_some_and(|s| name.ends_with(s)) {
-            &mut plist
-        } else {
+        let bundle_file = (!cfg!(windows))
+            .then(|| {
+                BUNDLE_FILES
+                    .into_iter()
+                    .find(|f| name.strip_suffix(f).is_some_and(|n| n.ends_with(CONTENTS)))
+            })
+            .flatten();
+        if !name.ends_with(exe_suffix) && bundle_file.is_none() {
             continue;
-        };
+        }
         let mut data = Vec::new();
         file.read_to_end(&mut data).map_err(|e| e.to_string())?;
-        *slot = Some(data);
+        match bundle_file {
+            Some(path) => bundle.push((path, data)),
+            None => exe = Some(data),
+        }
     }
     let exe = exe.ok_or("the package has no markdone executable")?;
-    Ok(Files { exe, plist })
+    Ok(Files { exe, bundle })
 }
 
 /// Put the new files in place of the running program's.
 fn install_files(exe: &Path, files: &Files, version: &str) -> Result<(), String> {
     replace_exe(exe, &files.exe).map_err(|e| format!("replacing {}: {e}", exe.display()))?;
     #[cfg(target_os = "macos")]
-    if let (Some(plist), Some(bundle)) = (&files.plist, bundle_of(exe)) {
-        let path = bundle.join("Contents").join("Info.plist");
-        if let Err(e) = write_then_rename(&path, plist) {
-            eprintln!("[markdone] update: Info.plist not replaced: {e}");
+    if let Some(bundle) = bundle_of(exe) {
+        let contents = bundle.join("Contents");
+        for (name, data) in &files.bundle {
+            let path = contents.join(name);
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| write_then_rename(&path, data));
+            if let Err(e) = written {
+                eprintln!("[markdone] update: {name} not replaced: {e}");
+            }
         }
     }
     #[cfg(windows)]
@@ -583,6 +606,42 @@ mod tests {
         std::io::Write::write_all(&mut gz, &tar).unwrap();
         let files = extract(&gz.finish().unwrap()).unwrap();
         assert_eq!(files.exe, b"new program");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn extracts_the_program_files_from_a_release_archive() {
+        let dir = "markdone-v9.0.0-x/";
+        let app = "markdone-v9.0.0-x/Markdone.app/Contents/";
+        let entries = [
+            (format!("{dir}README.md"), &b"readme"[..]),
+            (format!("{dir}markdone.exe"), &b"new windows program"[..]),
+            (format!("{app}MacOS/markdone"), &b"new mac program"[..]),
+            (format!("{app}Info.plist"), &b"plist"[..]),
+            (format!("{app}_CodeSignature/CodeResources"), &b"seal"[..]),
+            (format!("{app}Resources/markdone.icns"), &b"icon"[..]),
+        ];
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (path, data) in entries {
+            zip.start_file(path, options).unwrap();
+            std::io::Write::write_all(&mut zip, data).unwrap();
+        }
+        let files = extract(&zip.finish().unwrap().into_inner()).unwrap();
+        if cfg!(windows) {
+            assert_eq!(files.exe, b"new windows program");
+            assert!(files.bundle.is_empty());
+        } else {
+            assert_eq!(files.exe, b"new mac program");
+            assert_eq!(
+                files.bundle,
+                [
+                    ("Info.plist", b"plist".to_vec()),
+                    ("_CodeSignature/CodeResources", b"seal".to_vec()),
+                ]
+            );
+        }
     }
 
     #[cfg(unix)]

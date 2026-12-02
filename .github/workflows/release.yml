@@ -193,6 +193,13 @@ jobs:
               cp "$bin" "$app/MacOS/markdone"
               cp packaging/macos/markdone.icns "$app/Resources/"
               sed "s/__VERSION__/$version/g" packaging/macos/Info.plist > "$app/Info.plist"
+              # Ad-hoc sign the whole bundle. The linker only signs the bare executable
+              # ("linker-signed"), which doesn't seal Info.plist and the resources: macOS
+              # then rejects the downloaded app as damaged or invalid instead of asking
+              # whether to open an app from an unidentified developer.
+              codesign --force --sign - --timestamp=none "dist/$name/Markdone.app"
+              codesign --verify --strict --verbose=2 "dist/$name/Markdone.app"
+              codesign --display --verbose=2 "dist/$name/Markdone.app"
               cp README.md LICENSE "dist/$name/"
               (cd dist && ditto -c -k --keepParent "$name" "$name.zip" && rm -rf "$name")
               ;;

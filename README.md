@@ -35,9 +35,10 @@ protected your PC: choose *More info → Run anyway*.
 ### macOS (Apple Silicon)
 
 Unzip `markdone-…-aarch64-apple-darwin.zip` and move `Markdone.app` to *Applications*.
-The app is not signed or notarized, so Gatekeeper blocks it the first time (it may even
-call it "damaged"). Remove the quarantine flag the download received, then open it
-normally:
+The app is only ad-hoc signed, not signed with an Apple Developer ID nor notarized, so
+Gatekeeper blocks it the first time ("Apple could not verify…"). Either open
+*System Settings → Privacy & Security* and choose *Open Anyway* for Markdone, or remove
+the quarantine flag the download received, then open it normally:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Markdone.app
