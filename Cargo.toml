@@ -1,6 +1,6 @@
 [package]
 name = "markdone"
-version = "0.8.1"
+version = "0.8.2"
 description = "A fast, lightweight Markdown editor with live inline rendering (forked from writ)"
 # Forked from writ by Wilfred Denton (MIT), https://github.com/wilfreddenton/writ
 authors = ["Wilfred Denton <wilfred@hey.com>"]
