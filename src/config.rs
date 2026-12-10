@@ -504,6 +504,23 @@ fn resolve(file: FileConfig) -> ResolvedConfig {
             cfg.prefs.follow_system_theme = follow;
         }
     }
+    // Each mode needs a theme of its own brightness: with a dark theme in the light slot
+    // (or the reverse) both modes look alike and switching between them changes nothing.
+    let defaults = Preferences::default();
+    if cfg.themes.resolve(&cfg.prefs.dark_theme).is_light() {
+        eprintln!(
+            "[markdone] config: '{}' is a light theme, using {} for dark mode",
+            cfg.prefs.dark_theme, defaults.dark_theme
+        );
+        cfg.prefs.dark_theme = defaults.dark_theme;
+    }
+    if !cfg.themes.resolve(&cfg.prefs.light_theme).is_light() {
+        eprintln!(
+            "[markdone] config: '{}' is a dark theme, using {} for light mode",
+            cfg.prefs.light_theme, defaults.light_theme
+        );
+        cfg.prefs.light_theme = defaults.light_theme;
+    }
     cfg.theme = cfg
         .themes
         .resolve(cfg.prefs.theme_for(cfg.prefs.theme_mode));
@@ -866,6 +883,18 @@ mod tests {
             fixed.effective_mode(Some(ThemeMode::Dark)),
             ThemeMode::Light
         );
+    }
+
+    /// A theme of the wrong brightness in a mode's slot falls back to that mode's default,
+    /// so light and dark mode always differ.
+    #[test]
+    fn mismatched_theme_slots_fall_back_to_defaults() {
+        let f: FileConfig =
+            toml::from_str("[theme]\ndark = \"one-light\"\nlight = \"tokyo-night\"").unwrap();
+        let cfg = resolve(f);
+        let d = Preferences::default();
+        assert_eq!(cfg.prefs.dark_theme, d.dark_theme);
+        assert_eq!(cfg.prefs.light_theme, d.light_theme);
     }
 
     /// A pre-modes config's single `name` fills the slot matching its background and

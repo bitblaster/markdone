@@ -1050,8 +1050,8 @@ struct App {
     session_saved: Option<Session>,
     /// The preferences in effect.
     prefs: Preferences,
-    /// Themes offered in the Preferences window.
-    theme_names: Vec<String>,
+    /// Themes offered in the Preferences window, each with whether it is light.
+    theme_names: Vec<(String, bool)>,
     /// The config file preferences are saved to.
     config_path: Option<PathBuf>,
     /// The Preferences window is shown.
@@ -1305,7 +1305,11 @@ impl App {
             session_saved: None,
             restart: false,
             prefs: config.prefs.clone(),
-            theme_names: config.theme_names.clone(),
+            theme_names: config
+                .theme_names
+                .iter()
+                .map(|n| (n.clone(), config.themes.resolve(n).is_light()))
+                .collect(),
             themes: config.themes.clone(),
             system_theme,
             applied_theme,
