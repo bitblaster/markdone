@@ -43,7 +43,7 @@ pub fn show(
     ctx: &egui::Context,
     open: &mut bool,
     prefs: &mut Preferences,
-    theme_names: &[String],
+    theme_names: &[(String, bool)],
     font_families: &[FontFamilyInfo],
     config_path: Option<&Path>,
     dict_status: &HashMap<String, DownloadState>,
@@ -163,7 +163,7 @@ fn settings_grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
         .show(ui, add);
 }
 
-fn appearance_page(ui: &mut egui::Ui, prefs: &mut Preferences, theme_names: &[String]) {
+fn appearance_page(ui: &mut egui::Ui, prefs: &mut Preferences, theme_names: &[(String, bool)]) {
     settings_grid(ui, "prefs-appearance", |ui| {
         ui.label("Mode");
         ui.vertical(|ui| {
@@ -181,11 +181,23 @@ fn appearance_page(ui: &mut egui::Ui, prefs: &mut Preferences, theme_names: &[St
         ui.end_row();
 
         ui.label("Dark theme");
-        theme_picker(ui, "prefs-dark-theme", &mut prefs.dark_theme, theme_names);
+        theme_picker(
+            ui,
+            "prefs-dark-theme",
+            &mut prefs.dark_theme,
+            theme_names,
+            false,
+        );
         ui.end_row();
 
         ui.label("Light theme");
-        theme_picker(ui, "prefs-light-theme", &mut prefs.light_theme, theme_names);
+        theme_picker(
+            ui,
+            "prefs-light-theme",
+            &mut prefs.light_theme,
+            theme_names,
+            true,
+        );
         ui.end_row();
     });
     note(
@@ -388,13 +400,19 @@ fn privacy_page(ui: &mut egui::Ui, prefs: &mut Preferences) {
     );
 }
 
-/// A drop-down of the theme names (built-ins, then the config file's own).
-fn theme_picker(ui: &mut egui::Ui, id: &str, value: &mut String, names: &[String]) {
+/// A drop-down of the themes of one brightness (`light`): only those suit that mode's slot.
+fn theme_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut String,
+    names: &[(String, bool)],
+    light: bool,
+) {
     egui::ComboBox::from_id_salt(id)
         .selected_text(value.as_str())
         .width(220.0)
         .show_ui(ui, |ui| {
-            for name in names {
+            for (name, _) in names.iter().filter(|(_, l)| *l == light) {
                 ui.selectable_value(value, name.clone(), name.as_str());
             }
         });
@@ -439,7 +457,10 @@ mod tests {
     fn every_page_draws_without_changing_anything() {
         let ctx = egui::Context::default();
         let mut prefs = Preferences::default();
-        let themes = vec!["dracula".to_string(), "catppuccin-latte".to_string()];
+        let themes = vec![
+            ("dracula".to_string(), false),
+            ("catppuccin-latte".to_string(), true),
+        ];
         let status = HashMap::from([(
             "it_IT".to_string(),
             DownloadState::Failed("offline".to_string()),
