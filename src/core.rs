@@ -1007,13 +1007,16 @@ impl Editor {
 
     /// Open the find bar in Find or Replace mode, focus the search field, and rescan.
     /// An already-open bar keeps its typed query/replacement (only the mode/focus change),
-    /// so toggling Find↔Replace doesn't lose what you typed.
+    /// so toggling Find↔Replace doesn't lose what you typed — unless the document has a
+    /// single-line selection: that becomes the query (escaped in regex mode, and selected
+    /// in the field so typing replaces it), whether the bar was open or not.
     pub fn open_find(&mut self, replace: bool) {
         let mode = if replace {
             FindMode::Replace
         } else {
             FindMode::Find
         };
+        let seed = self.find_seed_from_selection();
         match self.find.as_mut() {
             Some(find) => {
                 find.mode = mode;
@@ -1035,7 +1038,35 @@ impl Editor {
                 });
             }
         }
+        if let (Some((seed, start)), Some(find)) = (seed, self.find.as_mut()) {
+            let query = if find.regex {
+                regex::escape(&seed)
+            } else {
+                seed
+            };
+            find.search.set_text(&query);
+            find.search.select_all();
+            find.scanned = None;
+            // The rescan picks the first match at/after the caret: start from the
+            // selection, so the selected occurrence itself becomes the active match.
+            self.set_cursor(start);
+        }
         self.find_rescan();
+    }
+
+    /// The text to seed the find query with: the document selection, when it is on one
+    /// line and is not just the find bar's own active match (re-opening the bar while it
+    /// selects a match must keep the typed query, e.g. a regex).
+    /// Returns the text and the selection start.
+    fn find_seed_from_selection(&self) -> Option<(String, usize)> {
+        let range = self.selection_range()?;
+        if let Some(find) = self.find.as_ref()
+            && find.active.and_then(|i| find.matches.get(i)) == Some(&range)
+        {
+            return None;
+        }
+        let text = self.selected_text()?;
+        (!text.contains(['\n', '\r'])).then_some((text, range.start))
     }
 
     pub fn close_find(&mut self) {
@@ -3485,6 +3516,50 @@ let code = target(); // fenced block line
         assert_eq!(e.text(), "bb a a\n");
         e.undo();
         assert_eq!(e.text(), "a a a\n", "one undo reverts a single replace");
+    }
+
+    #[test]
+    fn open_find_seeds_the_query_from_the_selection() {
+        let mut e = Editor::new("one two one two\n");
+        e.state.selection = Selection::new(12, 15);
+        e.open_find(false);
+        let find = e.find_state().unwrap();
+        assert_eq!(find.search.text(), "two");
+        assert_eq!(
+            find.search.selected_text(),
+            Some("two"),
+            "typing replaces it"
+        );
+        assert_eq!(
+            find.active,
+            Some(1),
+            "the selected occurrence is the active one"
+        );
+
+        // Already open: a new selection replaces the typed query (Replace too).
+        e.find_state_mut().unwrap().focused = false;
+        e.state.selection = Selection::new(0, 3);
+        e.open_find(true);
+        assert_eq!(e.find_state().unwrap().search.text(), "one");
+        assert_eq!(e.find_state().unwrap().active, Some(0));
+
+        // Re-opening while the selection is just the active match keeps the query.
+        set_query(&mut e, "o.e");
+        e.find_state_mut().unwrap().regex = true;
+        e.find_rescan();
+        e.open_find(false);
+        assert_eq!(e.find_state().unwrap().search.text(), "o.e");
+
+        // Regex mode escapes the seed; multi-line selections are ignored.
+        let mut m = Editor::new("a.b\nc\n");
+        m.open_find(false);
+        m.find_state_mut().unwrap().regex = true;
+        m.state.selection = Selection::new(0, 3);
+        m.open_find(false);
+        assert_eq!(m.find_state().unwrap().search.text(), r"a\.b");
+        m.state.selection = Selection::new(2, 5);
+        m.open_find(false);
+        assert_eq!(m.find_state().unwrap().search.text(), r"a\.b");
     }
 
     #[test]
