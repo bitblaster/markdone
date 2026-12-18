@@ -633,9 +633,10 @@ pub(crate) enum WritEvent {
     OpenPicked(Vec<PathBuf>),
     /// Another launch handed over these files (empty: just raise the window).
     InstanceOpen(Vec<PathBuf>),
-    /// Files dropped on the window (Wayland; winit reports them itself elsewhere).
+    /// Files dropped on the window (Wayland; winit reports them itself elsewhere), and
+    /// where (surface-local, logical px).
     #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
-    FilesDropped(Vec<PathBuf>),
+    FilesDropped(Vec<PathBuf>, Option<(f64, f64)>),
     /// The folder picker of the paste-image dialog closed (`None`: cancelled).
     PasteFolderPicked(Option<PathBuf>),
     /// New dictionaries are in use: the lines must be checked again.
@@ -1052,6 +1053,13 @@ fn record_if_far(nav: &mut NavHistory, from: Location, here: &Location) {
     }
 }
 
+/// Files reported dropped by winit, gathered until `about_to_wait`.
+struct Dropped {
+    paths: Vec<PathBuf>,
+    /// The pointer when the first arrived (client area, device px).
+    at: Option<(f32, f32)>,
+}
+
 struct App {
     context: RenderContext,
     // One renderer suffices; keyed to the surface's device.
@@ -1197,6 +1205,9 @@ struct App {
     /// Wayland file drag-and-drop listener (stopped in `exiting`).
     #[cfg(all(unix, not(target_os = "macos")))]
     dnd: Option<crate::wayland_dnd::Listener>,
+    /// Files winit reported dropped (one event each) since the last `about_to_wait`, and
+    /// where the pointer was at the first: handled together, at that point.
+    dropped: Option<Dropped>,
     /// Up/Down column memory: the x (device px) to aim for, valid while the caret is
     /// still at the offset the last vertical move left it.
     visual_goal: Option<(f32, usize)>,
@@ -1390,6 +1401,7 @@ impl App {
             ac_row_rects: Vec::new(),
             #[cfg(all(unix, not(target_os = "macos")))]
             dnd: None,
+            dropped: None,
             visual_goal: None,
             context_menu: None,
             context_menu_open: false,
@@ -2389,8 +2401,8 @@ impl App {
                 // SAFETY: winit's display lives as long as the event loop, i.e. the app.
                 // The listener is stopped in `exiting`, before winit disconnects.
                 let started = unsafe {
-                    crate::wayland_dnd::start(wayland.display.as_ptr(), move |paths| {
-                        let _ = proxy.send_event(WritEvent::FilesDropped(paths));
+                    crate::wayland_dnd::start(wayland.display.as_ptr(), move |paths, at| {
+                        let _ = proxy.send_event(WritEvent::FilesDropped(paths, at));
                     })
                 };
                 match started {
@@ -2403,9 +2415,10 @@ impl App {
         let _ = window;
     }
 
-    /// Files dropped on the window: images go into the document as image links (at the
-    /// caret), everything else opens in tabs.
-    fn files_dropped(&mut self, paths: Vec<PathBuf>) {
+    /// Files dropped on the window: images go into the document as image links, at the
+    /// point they were dropped on (`at`: client area, device px) or else at the caret
+    /// (replacing the selection); everything else opens in tabs.
+    fn files_dropped(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>) {
         let (images, docs): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|p| crate::format::is_image(p));
         if !images.is_empty() {
@@ -2423,6 +2436,12 @@ impl App {
                 let c = self.doc_engine.editor.cursor_position();
                 c..c
             });
+            // Dropped on the text (not inside the selection, which it then replaces):
+            // insert there, which also keeps the view from jumping to a distant caret.
+            let selection = match at.and_then(|(x, y)| self.drop_offset(x, y)) {
+                Some(off) if !selection.contains(&off) && off != selection.end => off..off,
+                _ => selection,
+            };
             let text = links.join("\n");
             let end = selection.start + text.len();
             self.apply_format(crate::format::TextEdit {
@@ -2437,6 +2456,28 @@ impl App {
                 state.window.focus_window();
             }
         }
+    }
+
+    /// The buffer offset under a point of the window's client area (device px), if it is
+    /// on the document (not on the bars above it, the find bar or the outline).
+    fn drop_offset(&self, x: f32, y: f32) -> Option<usize> {
+        let state = self.state.as_ref()?;
+        let (w, vh, scale) = state.viewport();
+        // The outline panel's rect is in egui points, over the whole window.
+        let point = egui::pos2(x / scale, y / scale);
+        if self
+            .ui
+            .as_ref()
+            .and_then(UiLayer::side_panel)
+            .is_some_and(|r| r.contains(point))
+        {
+            return None;
+        }
+        let y = y - state.top_inset();
+        if !(0.0..w).contains(&x) || !(0.0..vh).contains(&y) {
+            return None;
+        }
+        self.doc_engine.doc.as_ref()?.hit_test(x, y)
     }
 
     /// The active document's text and selection (the caret as an empty range).
@@ -5077,8 +5118,10 @@ impl ApplicationHandler<WritEvent> for App {
             }
             return;
         }
-        if let WritEvent::FilesDropped(paths) = event {
-            self.files_dropped(paths);
+        if let WritEvent::FilesDropped(paths, at) = event {
+            let scale = self.state.as_ref().map_or(1.0, |s| s.scale);
+            let at = at.map(|(x, y)| ((x as f32) * scale, (y as f32) * scale));
+            self.files_dropped(paths, at);
             return;
         }
         if let WritEvent::InstanceOpen(paths) = event {
@@ -5377,7 +5420,15 @@ impl ApplicationHandler<WritEvent> for App {
         match event {
             WindowEvent::CloseRequested => self.run_command(Command::Quit, event_loop),
             WindowEvent::Focused(true) => self.check_active_on_disk(),
-            WindowEvent::DroppedFile(path) => self.files_dropped(vec![path]),
+            WindowEvent::DroppedFile(path) => {
+                // One event per file: gather them, with the pointer (still where they were
+                // released) at the first; `about_to_wait` handles them together.
+                let dropped = self.dropped.get_or_insert_with(|| Dropped {
+                    paths: Vec::new(),
+                    at: crate::drop_point::pointer_in_window(&state.window),
+                });
+                dropped.paths.push(path);
+            }
             WindowEvent::Focused(false) => {
                 self.selection_drag = None;
                 self.drag_scroll_dy = 0.0;
@@ -7128,6 +7179,9 @@ impl ApplicationHandler<WritEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(Dropped { paths, at }) = self.dropped.take() {
+            self.files_dropped(paths, at);
+        }
         self.persist_session();
         self.autosave_tick();
         if self.prefs_save_at.is_some_and(|t| t <= Instant::now()) {

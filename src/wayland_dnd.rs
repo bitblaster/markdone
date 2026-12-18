@@ -4,7 +4,8 @@
 //! this module listens to the seat's `wl_data_device` on a second connection to
 //! winit's display, with its own event queue dispatched on a background thread: a drag
 //! carrying `text/uri-list` is accepted (copy) and, on drop, its `file://` URIs are
-//! decoded and handed to `on_drop`.
+//! decoded and handed to `on_drop`, with the drop position (the last `enter` / `motion`
+//! point: surface-local, in logical pixels).
 //!
 //! **Shutdown.** The display belongs to winit, which disconnects it (freeing it) when
 //! its event loop ends. The listener must be stopped before that ([`Listener::stop`],
@@ -32,7 +33,7 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_chi
 
 const URI_LIST: &str = "text/uri-list";
 
-type OnDrop = Box<dyn Fn(Vec<PathBuf>) + Send>;
+type OnDrop = Box<dyn Fn(Vec<PathBuf>, Option<(f64, f64)>) + Send>;
 
 struct State {
     conn: Connection,
@@ -40,6 +41,8 @@ struct State {
     offers: HashMap<ObjectId, Vec<String>>,
     /// The offer of the drag over the window, and whether it carries files.
     current: Option<(WlDataOffer, bool)>,
+    /// Where the drag is over the window (surface-local, logical px).
+    position: Option<(f64, f64)>,
     on_drop: OnDrop,
 }
 
@@ -76,7 +79,7 @@ impl Drop for Listener {
 /// [`Listener`] is stopped or dropped.
 pub unsafe fn start(
     display: *mut std::ffi::c_void,
-    on_drop: impl Fn(Vec<PathBuf>) + Send + 'static,
+    on_drop: impl Fn(Vec<PathBuf>, Option<(f64, f64)>) + Send + 'static,
 ) -> Result<Listener, String> {
     // SAFETY: the caller guarantees `display` is a live wl_display.
     let backend = unsafe { Backend::from_foreign_display(display.cast()) };
@@ -95,6 +98,7 @@ pub unsafe fn start(
         conn: conn.clone(),
         offers: HashMap::new(),
         current: None,
+        position: None,
         on_drop: Box::new(on_drop),
     };
     let stop = Arc::new(AtomicBool::new(false));
@@ -208,8 +212,11 @@ impl Dispatch<WlDataDevice, ()> for State {
             wl_data_device::Event::DataOffer { id } => {
                 state.offers.insert(id.id(), Vec::new());
             }
-            wl_data_device::Event::Enter { serial, id, .. } => {
+            wl_data_device::Event::Enter {
+                serial, x, y, id, ..
+            } => {
                 state.release_current();
+                state.position = Some((x, y));
                 let Some(offer) = id else { return };
                 let has_files = state
                     .offers
@@ -225,6 +232,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                 }
                 state.current = Some((offer, has_files));
             }
+            wl_data_device::Event::Motion { x, y, .. } => state.position = Some((x, y)),
             wl_data_device::Event::Leave => state.release_current(),
             wl_data_device::Event::Drop => {
                 if let Some((offer, true)) = state.current.take() {
@@ -234,7 +242,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                     }
                     state.forget(offer);
                     if !paths.is_empty() {
-                        (state.on_drop)(paths);
+                        (state.on_drop)(paths, state.position);
                     }
                 } else {
                     state.release_current();
@@ -253,6 +261,7 @@ impl Dispatch<WlDataDevice, ()> for State {
 
 impl State {
     fn release_current(&mut self) {
+        self.position = None;
         if let Some((offer, _)) = self.current.take() {
             self.forget(offer);
         }
@@ -324,7 +333,7 @@ mod tests {
     fn starts_and_stops_on_a_live_wayland_display() {
         let conn = Connection::connect_to_env().expect("a Wayland session");
         let display = conn.backend().display_ptr();
-        let mut listener = unsafe { start(display.cast(), |_| {}) }.expect("listener started");
+        let mut listener = unsafe { start(display.cast(), |_, _| {}) }.expect("listener started");
         std::thread::sleep(std::time::Duration::from_millis(150));
         let t = std::time::Instant::now();
         listener.stop();

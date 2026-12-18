@@ -190,6 +190,11 @@ impl UiLayer {
         self.side_panel = rect;
     }
 
+    /// The area of the table of contents panel (points), `None` when closed.
+    pub fn side_panel(&self) -> Option<egui::Rect> {
+        self.side_panel
+    }
+
     /// The cursor the editor shows over the document (the window has it already).
     pub fn set_editor_cursor(&mut self, icon: winit::window::CursorIcon) {
         use winit::window::CursorIcon as W;

@@ -50,7 +50,7 @@ math = ["dep:ratex-parser", "dep:ratex-layout", "dep:ratex-render", "dep:ratex-t
 editor = ["git", "github", "watch"]
 
 # the desktop editor application (winit shell). implies editor.
-app = ["editor", "remote-images", "mermaid", "math", "dep:winit", "dep:arboard", "dep:jiff", "dep:spellbook", "dep:open", "dep:clap", "dep:toml", "dep:dirs", "dep:egui", "dep:egui-winit", "dep:egui-wgpu", "dep:rfd", "dep:toml_edit", "dep:skrifa", "dep:interprocess", "dep:pulldown-cmark", "dep:htmd", "dep:wayland-client", "dep:wayland-backend", "dep:libc", "dep:zbus", "dep:futures-util", "dep:sha2", "dep:tar", "dep:flate2", "dep:zip"]
+app = ["editor", "remote-images", "mermaid", "math", "dep:winit", "dep:arboard", "dep:jiff", "dep:spellbook", "dep:open", "dep:clap", "dep:toml", "dep:dirs", "dep:egui", "dep:egui-winit", "dep:egui-wgpu", "dep:rfd", "dep:toml_edit", "dep:skrifa", "dep:interprocess", "dep:pulldown-cmark", "dep:htmd", "dep:wayland-client", "dep:wayland-backend", "dep:libc", "dep:x11-dl", "dep:windows-sys", "dep:objc2-app-kit", "dep:zbus", "dep:futures-util", "dep:sha2", "dep:tar", "dep:flate2", "dep:zip"]
 
 # the GhostText daemon (writd binary)
 ghosttext = ["app", "dep:tokio-tungstenite", "dep:futures"]
@@ -204,10 +204,21 @@ winresource = "0.1"
 wayland-client = { version = "0.31", optional = true }
 wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
 libc = { version = "0.2", optional = true }
+# Where files were dropped on an X11 window (winit drops the position): the pointer,
+# asked of the Xlib display winit already uses. Same version as winit's.
+x11-dl = { version = "2.21", optional = true }
 # The system light/dark preference: the XDG desktop portal over D-Bus (winit reports it
 # only on Windows/macOS). Pure-Rust client on the app's existing tokio runtime.
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
+
+# Where files were dropped on the window (winit drops the position): the pointer, asked
+# of the platform. Versions already in the tree, so nothing new is built.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow"] }
 
 # Updates: the executable from a release archive (tar.gz on Linux, zip elsewhere).
 [target.'cfg(target_os = "linux")'.dependencies]

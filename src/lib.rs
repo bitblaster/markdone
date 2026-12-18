@@ -84,6 +84,8 @@ pub mod core;
 pub mod cursor;
 pub mod diff;
 pub mod doc_layout;
+#[cfg(feature = "app")]
+pub mod drop_point;
 pub mod editor;
 #[cfg(feature = "app")]
 pub mod export;
