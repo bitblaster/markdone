@@ -2918,6 +2918,47 @@ impl DocLayout {
         self.caret_rect_at(line, display_off, caret_width)
     }
 
+    /// Home / End on a wrapped line: the buffer offset where the visual row holding
+    /// `buffer_off` starts (`end` false) or ends (`end` true). `None` when that boundary
+    /// is the source line's own (first row for Home, last row for End, a line that does
+    /// not wrap, a table row, an image block): the caller then moves by source line.
+    ///
+    /// A row's end is placed before its trailing whitespace (where the wrap happened):
+    /// the offset right after it is the next row's start, where the caret would show.
+    /// A row broken inside a word stops before its last character, for the same reason.
+    pub fn visual_row_boundary(&self, buffer_off: usize, end: bool) -> Option<usize> {
+        let line = self.line_of(buffer_off);
+        if matches!(self.table_lines.get(line), Some(Some(_)))
+            || self.image_blocks.get(line)?.is_some()
+        {
+            return None;
+        }
+        let layout = self.layouts.get(line)?;
+        if layout.len() < 2 {
+            return None;
+        }
+        let render = self.renders.get(line)?;
+        let display_off = render.map.buffer_to_display(buffer_off);
+        let rows: Vec<Range<usize>> = layout.lines().map(|l| l.text_range()).collect();
+        let i = rows
+            .iter()
+            .position(|r| display_off < r.end)
+            .unwrap_or(rows.len() - 1);
+        let row = &rows[i];
+        if !end {
+            return (i > 0).then(|| render.map.display_to_buffer(row.start));
+        }
+        if i + 1 == rows.len() {
+            return None;
+        }
+        let trimmed = render.text.get(row.clone())?.trim_end();
+        let mut stop = row.start + trimmed.len();
+        if stop == row.end {
+            stop = row.start + trimmed.char_indices().last().map_or(0, |(at, _)| at);
+        }
+        Some(render.map.display_to_buffer(stop))
+    }
+
     /// Screen-space caret rectangle *inside* an active IME composition (the spliced
     /// layout), or None when no preedit is active. Positions the drawn caret + the OS
     /// candidate popup at the composition point.
@@ -4441,6 +4482,66 @@ mod tests {
         // An out-of-range line index saturates to the last entry rather than panicking.
         doc.scroll_line_to_top(9999, viewport_h);
         assert_eq!(doc.scroll_y, doc.max_scroll(viewport_h));
+    }
+
+    /// Home / End on a wrapped line stop at the visual row's edges; the first row's
+    /// start and the last row's end are left to the source-line move (`None`).
+    #[test]
+    fn visual_row_boundary_follows_the_wrapped_rows() {
+        use crate::buffer::Buffer;
+        let mut engine = TextEngine::new();
+        let theme = EditorTheme::dracula();
+        let text = format!("{}end\nshort\n", "word ".repeat(80));
+        let mut buf: Buffer = text.parse().unwrap();
+        let snapshot = buf.render_snapshot();
+        let params = test_params(&theme, 400.0);
+        let doc = DocLayout::build(
+            &mut engine,
+            &mut LineCache::new(),
+            &mut RenderCache::new(),
+            &mut HeightCache::new(),
+            &mut TableCache::new(),
+            0,
+            &snapshot,
+            &theme,
+            None,
+            None,
+            &ImageCache::new(),
+            usize::MAX,
+            &params,
+            None,
+            0,
+            f32::INFINITY,
+            &[],
+            &(0..0),
+            &std::collections::HashMap::new(),
+        );
+        let rows: Vec<_> = doc.layouts[0].lines().map(|l| l.text_range()).collect();
+        assert!(rows.len() >= 3, "the long line wraps: {rows:?}");
+
+        // First row: Home is the line's (None), End stops before the wrapping space.
+        assert_eq!(doc.visual_row_boundary(2, false), None);
+        let end0 = doc.visual_row_boundary(2, true).unwrap();
+        assert_eq!(end0, rows[0].end - 1);
+        assert_eq!(&text[end0 - 4..end0 + 1], "word ");
+        let caret_row = |off| doc.caret_rect(off, 2.0).unwrap().1;
+        assert_eq!(caret_row(end0), caret_row(2), "End stays on the row");
+
+        // A middle row: both edges are its own.
+        let mid = rows[1].start + 2;
+        assert_eq!(doc.visual_row_boundary(mid, false), Some(rows[1].start));
+        assert_eq!(doc.visual_row_boundary(mid, true), Some(rows[1].end - 1));
+
+        // Last row: End is the line's; a short line has no rows of its own.
+        let last = rows.last().unwrap().start + 1;
+        assert_eq!(doc.visual_row_boundary(last, true), None);
+        assert_eq!(
+            doc.visual_row_boundary(last, false),
+            Some(rows.last().unwrap().start)
+        );
+        let short = text.find("short").unwrap() + 2;
+        assert_eq!(doc.visual_row_boundary(short, false), None);
+        assert_eq!(doc.visual_row_boundary(short, true), None);
     }
 
     /// Ghost (deleted) rows offset the real line below them, and clicks in a ghost

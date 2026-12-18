@@ -323,6 +323,35 @@ fn visual_vertical_target(
     (editor.line_of(off) == next).then_some(off)
 }
 
+/// Home / End (macOS: also Cmd+Left / Cmd+Right) on a wrapped line: the start / end of
+/// the caret's visual row. `None` for other keys, when that boundary is the source
+/// line's own, or when the caret is already on it — so, as in Kate, a second press goes
+/// on to the source line's start / end (then [`apply_key`] moves by source line).
+fn visual_row_target(
+    engine: &DocEngine,
+    modifiers: ModifiersState,
+    event: &winit::event::KeyEvent,
+) -> Option<usize> {
+    let mac = cfg!(target_os = "macos");
+    let cmd = modifiers.super_key();
+    let end = match &event.logical_key {
+        Key::Named(NamedKey::Home) if !modifiers.control_key() && !cmd => false,
+        Key::Named(NamedKey::End) if !modifiers.control_key() && !cmd => true,
+        Key::Named(NamedKey::ArrowLeft) if mac && cmd => false,
+        Key::Named(NamedKey::ArrowRight) if mac && cmd => true,
+        _ => return None,
+    };
+    if modifiers.alt_key() {
+        return None;
+    }
+    let caret = engine.editor.state.selection.head;
+    engine
+        .doc
+        .as_ref()?
+        .visual_row_boundary(caret, end)
+        .filter(|&target| target != caret)
+}
+
 /// Extra left padding (logical px) for the line numbers: room for the widest number in
 /// a monospace digit at the numbers' size, plus a gap.
 fn line_number_gutter(font_size: f32, line_count: usize) -> f32 {
@@ -6452,6 +6481,24 @@ impl ApplicationHandler<WritEvent> for App {
                     let extend = self.modifiers.shift_key();
                     self.doc_engine.editor.move_to(target, extend);
                     self.visual_goal = self.visual_goal.map(|(x, _)| (x, target));
+                    apply_edit_effects(
+                        &mut self.doc_engine,
+                        &mut self.hovered,
+                        &self.runtime,
+                        &self.proxy,
+                        None,
+                        &state.window,
+                        w,
+                        state.scale,
+                        vh,
+                    );
+                    return;
+                }
+                // Home / End go to the start / end of the visual row (a wrapped line's
+                // row on screen, not its source line); macOS Cmd+Left / Cmd+Right too.
+                if let Some(target) = visual_row_target(&self.doc_engine, self.modifiers, &event) {
+                    let extend = self.modifiers.shift_key();
+                    self.doc_engine.editor.move_to(target, extend);
                     apply_edit_effects(
                         &mut self.doc_engine,
                         &mut self.hovered,
