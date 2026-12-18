@@ -1008,8 +1008,9 @@ impl Editor {
     /// Open the find bar in Find or Replace mode, focus the search field, and rescan.
     /// An already-open bar keeps its typed query/replacement (only the mode/focus change),
     /// so toggling Find↔Replace doesn't lose what you typed — unless the document has a
-    /// single-line selection: that becomes the query (escaped in regex mode, and selected
-    /// in the field so typing replaces it), whether the bar was open or not.
+    /// single-line selection: that becomes the query (escaped in regex mode), whether the
+    /// bar was open or not. Either way the query ends up selected in the field, so typing
+    /// replaces it.
     pub fn open_find(&mut self, replace: bool) {
         let mode = if replace {
             FindMode::Replace
@@ -1022,6 +1023,7 @@ impl Editor {
                 find.mode = mode;
                 find.focus = FieldFocus::Search;
                 find.focused = true;
+                find.search.select_all();
             }
             None => {
                 self.find = Some(FindState {
@@ -3549,6 +3551,14 @@ let code = target(); // fenced block line
         e.find_rescan();
         e.open_find(false);
         assert_eq!(e.find_state().unwrap().search.text(), "o.e");
+
+        // Re-opening with nothing selected keeps the query, selected in the field.
+        e.state.selection = Selection::new(4, 4);
+        e.find_state_mut().unwrap().search.set_text("tw");
+        e.open_find(false);
+        let find = e.find_state().unwrap();
+        assert_eq!(find.search.text(), "tw");
+        assert_eq!(find.search.selected_text(), Some("tw"));
 
         // Regex mode escapes the seed; multi-line selections are ignored.
         let mut m = Editor::new("a.b\nc\n");
