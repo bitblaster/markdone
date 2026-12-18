@@ -352,6 +352,16 @@ fn visual_row_target(
         .filter(|&target| target != caret)
 }
 
+/// Whether `event` is the Undo / Redo shortcut [`apply_key`] handles (Ctrl/Cmd+Z,
+/// Ctrl/Cmd+Shift+Z, Ctrl/Cmd+Y). Undoing or redoing an edit made away from the caret (a
+/// checkbox clicked with the mouse) leaves the caret where it is: then the view stays
+/// too, instead of scrolling back to a caret that may be far from what is being read.
+fn undo_keeps_view(modifiers: ModifiersState, event: &winit::event::KeyEvent) -> bool {
+    (modifiers.control_key() || modifiers.super_key())
+        && matches!(&event.logical_key, Key::Character(c)
+            if c.as_str().eq_ignore_ascii_case("z") || c.as_str().eq_ignore_ascii_case("y"))
+}
+
 /// Extra left padding (logical px) for the line numbers: room for the widest number in
 /// a monospace digit at the numbers' size, plus a gap.
 fn line_number_gutter(font_size: f32, line_count: usize) -> f32 {
@@ -3040,18 +3050,19 @@ impl App {
 
     /// The active document's text was replaced from disk: treat it like an edit
     /// (refresh detection, revalidate refs, reload images) and redraw.
+    /// The view stays where it is: the caret, moved to the start of its line, is not
+    /// revealed (it may be far from the part being read when the file changes).
     fn after_reload(&mut self) {
         let Some(state) = self.state.as_ref() else {
             return;
         };
         let (w, vh, scale) = state.viewport();
         let window = state.window.clone();
-        apply_edit_effects(
+        apply_edit_effects_in_place(
             &mut self.doc_engine,
             &mut self.hovered,
             &self.runtime,
             &self.proxy,
-            None,
             &window,
             w,
             scale,
@@ -3346,6 +3357,7 @@ impl App {
                 self.move_tab(from, to);
             }
             Command::Undo | Command::Redo => {
+                let caret_before = self.doc_engine.editor.state.selection.head;
                 if cmd == Command::Undo {
                     self.doc_engine.editor.undo();
                 } else {
@@ -3353,7 +3365,9 @@ impl App {
                 }
                 self.doc_engine.editor.find_rescan();
                 let (w, vh, scale) = state.viewport();
-                apply_edit_effects(
+                // See `undo_keeps_view`.
+                let reveal = self.doc_engine.editor.state.selection.head != caret_before;
+                edit_effects(
                     &mut self.doc_engine,
                     &mut self.hovered,
                     &self.runtime,
@@ -3363,6 +3377,7 @@ impl App {
                     w,
                     scale,
                     vh,
+                    reveal,
                 );
             }
             Command::Find | Command::Replace => {
@@ -3805,8 +3820,13 @@ fn after_edit(
     w: f32,
     scale: f32,
     editor_h: f32,
+    reveal_cursor: bool,
 ) {
-    doc_engine.refresh(w, scale, editor_h);
+    if reveal_cursor {
+        doc_engine.refresh(w, scale, editor_h);
+    } else {
+        doc_engine.rebuild_preserving_scroll(w, scale, editor_h);
+    }
     let visible = doc_engine.doc.as_ref().map(|d| {
         let (a, b) = d.visible_range(editor_h);
         a..b
@@ -3832,6 +3852,43 @@ fn apply_edit_effects(
     scale: f32,
     editor_h: f32,
 ) {
+    edit_effects(
+        doc_engine, hovered, runtime, proxy, ac, window, w, scale, editor_h, true,
+    );
+}
+
+/// [`apply_edit_effects`] for an edit made away from the caret (a checkbox clicked with
+/// the mouse): the view stays where it is instead of scrolling back to the caret, which
+/// also stays put; the next keystroke reveals it as usual.
+#[allow(clippy::too_many_arguments)]
+fn apply_edit_effects_in_place(
+    doc_engine: &mut DocEngine,
+    hovered: &mut Option<HoverTarget>,
+    runtime: &tokio::runtime::Handle,
+    proxy: &EventLoopProxy<WritEvent>,
+    window: &Window,
+    w: f32,
+    scale: f32,
+    editor_h: f32,
+) {
+    edit_effects(
+        doc_engine, hovered, runtime, proxy, None, window, w, scale, editor_h, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_effects(
+    doc_engine: &mut DocEngine,
+    hovered: &mut Option<HoverTarget>,
+    runtime: &tokio::runtime::Handle,
+    proxy: &EventLoopProxy<WritEvent>,
+    ac: Option<(&Arc<AtomicU64>, &AcSlot)>,
+    window: &Window,
+    w: f32,
+    scale: f32,
+    editor_h: f32,
+    reveal_cursor: bool,
+) {
     // A buffer edit while the find bar is open leaves the highlighted match set stale
     // (fall-through typing, undo/redo, replace). Rescan so highlights track the document;
     // it no-ops when (version, query, case, regex) is unchanged. Runs before `after_edit`
@@ -3840,7 +3897,15 @@ fn apply_edit_effects(
         doc_engine.editor.find_rescan();
     }
     *hovered = None;
-    after_edit(doc_engine, runtime, proxy, w, scale, editor_h);
+    after_edit(
+        doc_engine,
+        runtime,
+        proxy,
+        w,
+        scale,
+        editor_h,
+        reveal_cursor,
+    );
     if let Some((ac_gen, ac_slot)) = ac {
         sync_autocomplete(&mut doc_engine.editor, runtime, proxy, ac_gen, ac_slot);
     }
@@ -5855,13 +5920,13 @@ impl ApplicationHandler<WritEvent> for App {
                         self.doc_engine.editor.toggle_checkbox(line);
                         // A checkbox flip is a real buffer edit — run the full effect
                         // pipeline (find-rescan, ref/image sync) rather than a bare refresh
-                        // that would leave find highlights and detection stale.
-                        apply_edit_effects(
+                        // that would leave find highlights and detection stale; but keep
+                        // the view on the clicked box, not on the (maybe distant) caret.
+                        apply_edit_effects_in_place(
                             &mut self.doc_engine,
                             &mut self.hovered,
                             &self.runtime,
                             &self.proxy,
-                            None,
                             &state.window,
                             w,
                             state.scale,
@@ -6512,8 +6577,11 @@ impl ApplicationHandler<WritEvent> for App {
                     );
                     return;
                 }
+                let caret_before = self.doc_engine.editor.state.selection.head;
                 if apply_key(&mut self.doc_engine.editor, self.modifiers, &event) {
-                    apply_edit_effects(
+                    let reveal = !(undo_keeps_view(self.modifiers, &event)
+                        && self.doc_engine.editor.state.selection.head == caret_before);
+                    edit_effects(
                         &mut self.doc_engine,
                         &mut self.hovered,
                         &self.runtime,
@@ -6523,6 +6591,7 @@ impl ApplicationHandler<WritEvent> for App {
                         w,
                         state.scale,
                         vh,
+                        reveal,
                     );
                 }
             }
