@@ -134,7 +134,31 @@ enum Answer {
     Retiring,
 }
 
+/// Let the running instance come to the foreground. Windows grants that to the program the
+/// user just launched (this one), which may pass it on to one other process; without it
+/// the instance could only flash its taskbar button. Best effort: the files are handed
+/// over anyway.
+#[cfg(windows)]
+fn yield_foreground(stream: &Stream) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+    let pid = match stream.peer_creds() {
+        Ok(creds) => creds.pid(),
+        Err(e) => {
+            eprintln!("[markdone] unknown process id of the running instance: {e}");
+            return;
+        }
+    };
+    if let Some(pid) = pid {
+        // SAFETY: a plain call taking a process id. It fails when this process may not
+        // take the foreground itself (e.g. launched in the background).
+        unsafe { AllowSetForegroundWindow(pid) };
+    }
+}
+
 fn forward(mut stream: Stream, paths: &[PathBuf], token: Option<&str>) -> io::Result<Answer> {
+    // Before the request: the instance may raise its window as soon as it reads it.
+    #[cfg(windows)]
+    yield_foreground(&stream);
     stream.write_all(&encode(paths, token))?;
     stream.flush()?;
     // Wait for the acknowledgement on a helper thread (sync streams have no timeout).
