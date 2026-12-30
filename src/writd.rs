@@ -88,79 +88,6 @@ fn parse_github_repo_from_title(title: &str) -> Option<String> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_github_repo_from_url() {
-        // Issue URL
-        assert_eq!(
-            parse_github_repo_from_url("https://github.com/owner/repo/issues/123"),
-            Some("owner/repo".to_string())
-        );
-
-        // PR URL
-        assert_eq!(
-            parse_github_repo_from_url("https://github.com/owner/repo/pull/456"),
-            Some("owner/repo".to_string())
-        );
-
-        // Repo root
-        assert_eq!(
-            parse_github_repo_from_url("https://github.com/owner/repo"),
-            Some("owner/repo".to_string())
-        );
-
-        // Non-GitHub URL
-        assert_eq!(
-            parse_github_repo_from_url("https://gitlab.com/owner/repo"),
-            None
-        );
-
-        // Invalid URL
-        assert_eq!(parse_github_repo_from_url("not a url"), None);
-    }
-
-    #[test]
-    fn test_parse_github_repo_from_title() {
-        // PR title format
-        assert_eq!(
-            parse_github_repo_from_title(
-                "`wit-parser`: Add validation hooks · Pull Request #2419 · bytecodealliance/wasm-tools"
-            ),
-            Some("bytecodealliance/wasm-tools".to_string())
-        );
-
-        // Issue title format
-        assert_eq!(
-            parse_github_repo_from_title("Bug report · Issue #123 · rust-lang/rust"),
-            Some("rust-lang/rust".to_string())
-        );
-
-        // With GitHub suffix
-        assert_eq!(
-            parse_github_repo_from_title("Some title · owner/repo · GitHub"),
-            Some("owner/repo".to_string())
-        );
-
-        // Repo with dots and underscores
-        assert_eq!(
-            parse_github_repo_from_title("Title · Issue #1 · owner/repo.name_here"),
-            Some("owner/repo.name_here".to_string())
-        );
-
-        // No repo info
-        assert_eq!(parse_github_repo_from_title("Just a title"), None);
-
-        // Not a valid owner/repo pattern
-        assert_eq!(
-            parse_github_repo_from_title("Title · not a repo · something"),
-            None
-        );
-    }
-}
-
 /// Message from editor to browser
 #[derive(Serialize)]
 struct ServerMessage {
@@ -390,4 +317,77 @@ async fn handle_websocket(
     println!("Cleaned up session for {}", peer_addr);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_github_repo_from_url() {
+        // Issue URL
+        assert_eq!(
+            parse_github_repo_from_url("https://github.com/owner/repo/issues/123"),
+            Some("owner/repo".to_string())
+        );
+
+        // PR URL
+        assert_eq!(
+            parse_github_repo_from_url("https://github.com/owner/repo/pull/456"),
+            Some("owner/repo".to_string())
+        );
+
+        // Repo root
+        assert_eq!(
+            parse_github_repo_from_url("https://github.com/owner/repo"),
+            Some("owner/repo".to_string())
+        );
+
+        // Non-GitHub URL
+        assert_eq!(
+            parse_github_repo_from_url("https://gitlab.com/owner/repo"),
+            None
+        );
+
+        // Invalid URL
+        assert_eq!(parse_github_repo_from_url("not a url"), None);
+    }
+
+    #[test]
+    fn test_parse_github_repo_from_title() {
+        // PR title format
+        assert_eq!(
+            parse_github_repo_from_title(
+                "`wit-parser`: Add validation hooks · Pull Request #2419 · bytecodealliance/wasm-tools"
+            ),
+            Some("bytecodealliance/wasm-tools".to_string())
+        );
+
+        // Issue title format
+        assert_eq!(
+            parse_github_repo_from_title("Bug report · Issue #123 · rust-lang/rust"),
+            Some("rust-lang/rust".to_string())
+        );
+
+        // With GitHub suffix
+        assert_eq!(
+            parse_github_repo_from_title("Some title · owner/repo · GitHub"),
+            Some("owner/repo".to_string())
+        );
+
+        // Repo with dots and underscores
+        assert_eq!(
+            parse_github_repo_from_title("Title · Issue #1 · owner/repo.name_here"),
+            Some("owner/repo.name_here".to_string())
+        );
+
+        // No repo info
+        assert_eq!(parse_github_repo_from_title("Just a title"), None);
+
+        // Not a valid owner/repo pattern
+        assert_eq!(
+            parse_github_repo_from_title("Title · not a repo · something"),
+            None
+        );
+    }
 }
