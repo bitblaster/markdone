@@ -50,7 +50,7 @@ math = ["dep:ratex-parser", "dep:ratex-layout", "dep:ratex-render", "dep:ratex-t
 editor = ["git", "github", "watch"]
 
 # the desktop editor application (winit shell). implies editor.
-app = ["editor", "remote-images", "mermaid", "math", "dep:winit", "dep:arboard", "dep:jiff", "dep:spellbook", "dep:open", "dep:clap", "dep:toml", "dep:dirs", "dep:egui", "dep:egui-winit", "dep:egui-wgpu", "dep:rfd", "dep:toml_edit", "dep:skrifa", "dep:interprocess", "dep:pulldown-cmark", "dep:htmd", "dep:wayland-client", "dep:wayland-backend", "dep:libc", "dep:x11-dl", "dep:windows-sys", "dep:objc2-app-kit", "dep:zbus", "dep:futures-util", "dep:sha2", "dep:tar", "dep:flate2", "dep:zip"]
+app = ["editor", "remote-images", "mermaid", "math", "dep:winit", "dep:arboard", "dep:jiff", "dep:spellbook", "dep:open", "dep:clap", "dep:toml", "dep:dirs", "dep:egui", "dep:egui-winit", "dep:egui-wgpu", "dep:rfd", "dep:toml_edit", "dep:skrifa", "dep:interprocess", "dep:pulldown-cmark", "dep:htmd", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:libc", "dep:x11-dl", "dep:windows-sys", "dep:objc2-app-kit", "dep:zbus", "dep:futures-util", "dep:sha2", "dep:tar", "dep:flate2", "dep:zip"]
 
 # the GhostText daemon (writd binary)
 ghosttext = ["app", "dep:tokio-tungstenite", "dep:futures"]
@@ -203,6 +203,9 @@ winresource = "0.1"
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 wayland-client = { version = "0.31", optional = true }
 wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+# Raising the window with a launcher's activation token (winit takes one only for a new
+# window). Same version as winit's.
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 libc = { version = "0.2", optional = true }
 # Where files were dropped on an X11 window (winit drops the position): the pointer,
 # asked of the Xlib display winit already uses. Same version as winit's.

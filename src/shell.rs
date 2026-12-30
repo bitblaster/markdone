@@ -632,7 +632,7 @@ pub(crate) enum WritEvent {
     /// The Open dialog closed with these files (empty: cancelled).
     OpenPicked(Vec<PathBuf>),
     /// Another launch handed over these files (empty: just raise the window).
-    InstanceOpen(Vec<PathBuf>),
+    InstanceOpen(Vec<PathBuf>, Option<String>),
     /// Files dropped on the window (Wayland; winit reports them itself elsewhere), and
     /// where (surface-local, logical px).
     #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
@@ -1253,8 +1253,8 @@ impl App {
         } = startup;
         if let Some(listener) = instance {
             let proxy = proxy.clone();
-            single_instance::serve(listener, move |paths| {
-                let _ = proxy.send_event(WritEvent::InstanceOpen(paths));
+            single_instance::serve(listener, move |paths, token| {
+                let _ = proxy.send_event(WritEvent::InstanceOpen(paths, token));
             });
         }
         let active = active.min(editors.len() - 1);
@@ -5124,11 +5124,10 @@ impl ApplicationHandler<WritEvent> for App {
             self.files_dropped(paths, at);
             return;
         }
-        if let WritEvent::InstanceOpen(paths) = event {
+        if let WritEvent::InstanceOpen(paths, token) = event {
             self.open_paths(paths);
             if let Some(state) = self.state.as_ref() {
-                state.window.set_minimized(false);
-                state.window.focus_window();
+                raise_window(&state.window, token.as_deref());
             }
             return;
         }
@@ -7320,6 +7319,46 @@ impl ApplicationHandler<WritEvent> for App {
         .min();
         event_loop.set_control_flow(self.frame_retry.control_flow(other));
     }
+}
+
+/// Bring the window up for another launch. On Wayland that takes the launch's activation
+/// `token`; without one (e.g. from a terminal) the window can only ask for attention
+/// (its taskbar entry is highlighted).
+fn raise_window(window: &Window, token: Option<&str>) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use winit::raw_window_handle::{
+            HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+        };
+        if let (Ok(display), Ok(surface)) = (window.display_handle(), window.window_handle())
+            && let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface)) =
+                (display.as_raw(), surface.as_raw())
+        {
+            if let Some(token) = token {
+                // SAFETY: both belong to `window`, alive for the duration of the call.
+                let activated = unsafe {
+                    crate::wayland_activation::activate(
+                        display.display.as_ptr(),
+                        surface.surface.as_ptr(),
+                        token,
+                    )
+                };
+                match activated {
+                    Ok(()) => return,
+                    Err(e) => eprintln!("[markdone] cannot raise the window: {e}"),
+                }
+            }
+            if !window.has_focus() {
+                window
+                    .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
+            return;
+        }
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = token;
+    window.set_minimized(false);
+    window.focus_window();
 }
 
 /// Ask GitHub for a newer release, off the loop (answered by `UpdateChecked`).

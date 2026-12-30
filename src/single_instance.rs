@@ -8,8 +8,11 @@
 //! (replacing a socket file left behind by a crash).
 //!
 //! Protocol: the client sends each path followed by a NUL byte, then an empty record (a
-//! lone NUL) as the end; the server answers `ok\n` once it has queued the files. No
-//! files means "just bring the window up". An instance restarting after an update
+//! lone NUL) as the end, then the activation token its launcher gave it (NUL-terminated,
+//! empty if none), with which the instance may raise its window on Wayland. The token
+//! comes after the end so that an older instance, still running after an update, just
+//! ignores it. The server answers `ok\n` once it has queued the files. No files means
+//! "just bring the window up". An instance restarting after an update
 //! answers `retiring\n` instead: the launch then waits for it to exit and takes over.
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -73,6 +76,13 @@ fn socket_name() -> io::Result<Name<'static>> {
         .map(|n| n.into_owned())
 }
 
+/// The activation token this launch got from the file manager or launcher, if any.
+fn activation_token() -> Option<String> {
+    std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+}
+
 /// Hand `paths` (absolute) to a running instance, or become the instance.
 pub fn claim(paths: &[PathBuf]) -> Instance {
     let name = match socket_name() {
@@ -82,9 +92,10 @@ pub fn claim(paths: &[PathBuf]) -> Instance {
             return Instance::Standalone;
         }
     };
+    let token = activation_token();
     let start = Instant::now();
     while let Ok(stream) = Stream::connect(name.clone()) {
-        match forward(stream, paths) {
+        match forward(stream, paths, token.as_deref()) {
             Ok(Answer::Taken) => return Instance::Forwarded,
             Ok(Answer::Retiring) if start.elapsed() < RETIRE_WAIT => {
                 std::thread::sleep(Duration::from_millis(200));
@@ -123,8 +134,8 @@ enum Answer {
     Retiring,
 }
 
-fn forward(mut stream: Stream, paths: &[PathBuf]) -> io::Result<Answer> {
-    stream.write_all(&encode(paths))?;
+fn forward(mut stream: Stream, paths: &[PathBuf], token: Option<&str>) -> io::Result<Answer> {
+    stream.write_all(&encode(paths, token))?;
     stream.flush()?;
     // Wait for the acknowledgement on a helper thread (sync streams have no timeout).
     let (tx, rx) = std::sync::mpsc::channel();
@@ -145,22 +156,25 @@ fn forward(mut stream: Stream, paths: &[PathBuf]) -> io::Result<Answer> {
 }
 
 /// Serve launches forever on a background thread: each connection's files go to
-/// `on_open` (an empty list = raise the window).
-pub fn serve(listener: LocalSocketListener, on_open: impl Fn(Vec<PathBuf>) + Send + 'static) {
+/// `on_open` (an empty list = raise the window), with the launch's activation token.
+pub fn serve(
+    listener: LocalSocketListener,
+    on_open: impl Fn(Vec<PathBuf>, Option<String>) + Send + 'static,
+) {
     std::thread::Builder::new()
         .name("markdone-instance".into())
         .spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { continue };
                 let mut reader = BufReader::new(conn);
-                match read_paths(&mut reader) {
+                match read_request(&mut reader) {
                     Ok(_) if RETIRED.load(Ordering::SeqCst) => {
                         let _ = reader
                             .get_mut()
                             .write_all(format!("{RETIRING}\n").as_bytes());
                     }
-                    Ok(paths) => {
-                        on_open(paths);
+                    Ok((paths, token)) => {
+                        on_open(paths, token);
                         let _ = reader.get_mut().write_all(b"ok\n");
                     }
                     Err(e) => eprintln!("[markdone] bad request from another launch: {e}"),
@@ -170,29 +184,43 @@ pub fn serve(listener: LocalSocketListener, on_open: impl Fn(Vec<PathBuf>) + Sen
         .expect("spawn the instance listener");
 }
 
-fn encode(paths: &[PathBuf]) -> Vec<u8> {
+fn encode(paths: &[PathBuf], token: Option<&str>) -> Vec<u8> {
     let mut out = Vec::new();
     for path in paths {
         out.extend_from_slice(path_bytes(path).as_ref());
         out.push(0);
     }
-    out.push(0); // end
+    out.push(0); // end of the paths
+    out.extend_from_slice(token.unwrap_or_default().as_bytes());
+    out.push(0);
     out
+}
+
+/// Read one NUL-terminated record.
+fn read_record(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut record = Vec::new();
+    reader.read_until(0, &mut record)?;
+    if record.pop() != Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated request",
+        ));
+    }
+    Ok(record)
+}
+
+/// Read a launch's request: its paths and its activation token.
+fn read_request(reader: &mut impl BufRead) -> io::Result<(Vec<PathBuf>, Option<String>)> {
+    let paths = read_paths(reader)?;
+    let token = String::from_utf8(read_record(reader)?).ok();
+    Ok((paths, token.filter(|t| !t.is_empty())))
 }
 
 /// Read NUL-terminated paths up to the empty end record.
 fn read_paths(reader: &mut impl BufRead) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     loop {
-        let mut record = Vec::new();
-        let n = reader.read_until(0, &mut record)?;
-        if n == 0 || record.last() != Some(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated request",
-            ));
-        }
-        record.pop();
+        let record = read_record(reader)?;
         if record.is_empty() {
             return Ok(paths);
         }
@@ -236,15 +264,20 @@ mod tests {
             PathBuf::from("/x/strano\nnome.md"),
             PathBuf::from("/è/ü.md"),
         ];
-        let bytes = encode(&paths);
-        assert_eq!(read_paths(&mut &bytes[..]).unwrap(), paths);
-        // No files: just the end record.
+        let bytes = encode(&paths, Some("token-1"));
         assert_eq!(
-            read_paths(&mut &encode(&[])[..]).unwrap(),
-            Vec::<PathBuf>::new()
+            read_request(&mut &bytes[..]).unwrap(),
+            (paths.clone(), Some("token-1".into()))
+        );
+        // An older instance reads just the paths.
+        assert_eq!(read_paths(&mut &bytes[..]).unwrap(), paths);
+        // No files, no token.
+        assert_eq!(
+            read_request(&mut &encode(&[], None)[..]).unwrap(),
+            (Vec::new(), None)
         );
         // A truncated request is an error, not a partial open.
-        assert!(read_paths(&mut &bytes[..bytes.len() - 1]).is_err());
+        assert!(read_request(&mut &bytes[..bytes.len() - 1]).is_err());
     }
 
     /// A real socket: a second launch's files reach the first instance, in order.
@@ -264,12 +297,15 @@ mod tests {
             .create_sync()
             .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        serve(listener, move |paths| {
-            let _ = tx.send(paths);
+        serve(listener, move |paths, token| {
+            let _ = tx.send((paths, token));
         });
         let sent = vec![PathBuf::from("/tmp/one.md"), PathBuf::from("/tmp/two.md")];
-        forward(Stream::connect(name).unwrap(), &sent).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), sent);
+        forward(Stream::connect(name).unwrap(), &sent, Some("tok")).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (sent, Some("tok".into()))
+        );
         let _ = std::fs::remove_file(path);
     }
 }

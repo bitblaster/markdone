@@ -3131,6 +3131,7 @@ dependencies = [
  "vello_svg",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.61.2",
  "winit",
  "winresource",
